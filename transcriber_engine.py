@@ -6,10 +6,14 @@ pre-roll acústico y guardas anti-alucinación.
 """
 
 import re
+import os
+import wave
+import time
+import logging
 import threading
 import queue
 from collections import deque
-from typing import Optional, Callable, Dict, Any
+from typing import Optional, Callable, Dict, Any, List
 import numpy as np
 from scipy import signal as scipy_signal
 from faster_whisper import WhisperModel
@@ -19,34 +23,104 @@ from speaker_engine import SpeakerIdentifier
 from translator_engine import LocalTranslator
 from transcript_logger import TranscriptLogger
 
+logger = logging.getLogger("TraductorAudio.Transcriber")
+
 LATENCY_PRESETS: Dict[str, Dict[str, Any]] = {
+    "sentence_complete": {
+        "name": "🎯 Frase Completa (Borrador + Cierre Fiel)",
+        "min_speech": 0.85,      # 850 ms mínimo de habla
+        "max_speech": 8.5,       # Ventana controlada para frases completas sin saturar CPU
+        "pause_trigger": 0.72,   # Espera pausa real de frase (~720 ms)
+        "draft_interval": 2.00,  # Muestra borrador provisional en pantalla cada ~2.0s
+        "beam_size": 3,          # Alta fidelidad al consolidar frase completa
+        "silence_rms": 0.007
+    },
     "ultra_fast": {
         "name": "⚡ Ultra-Rápido (~1.5s)",
-        "min_speech": 0.55,      # 550 ms mínimo de habla neuronal
-        "max_speech": 5.2,       # Ventana hasta 5.2s antes de buscar valle entre palabras
-        "pause_trigger": 0.35,   # 350 ms de pausa disparan transcripción
-        "silence_rms": 0.007     # Umbral fallback solo para tests sintéticos
+        "min_speech": 0.55,
+        "max_speech": 5.2,
+        "pause_trigger": 0.35,
+        "draft_interval": 0.0,
+        "beam_size": 2,
+        "silence_rms": 0.007
     },
     "balanced": {
         "name": "⚖️ Equilibrado (~2.5s)",
         "min_speech": 0.75,
         "max_speech": 7.0,
-        "pause_trigger": 0.45,
+        "pause_trigger": 0.50,
+        "draft_interval": 1.80,
+        "beam_size": 2,
         "silence_rms": 0.008
     },
     "extended": {
         "name": "📖 Párrafos Largos (~4s)",
         "min_speech": 1.00,
-        "max_speech": 9.5,
-        "pause_trigger": 0.60,
+        "max_speech": 10.5,
+        "pause_trigger": 0.75,
+        "draft_interval": 2.00,
+        "beam_size": 3,
         "silence_rms": 0.009
     }
 }
 
 _TECH_PROMPT_EN = (
-    "Technical discussion: Raspberry Pi, Arduino, ESP32, microcontroller, "
-    "compute module, prototyping, hardware, software, IoT, cloud, API."
+    "Technical engineering discussion: STM32, CM5, DevOps, protocol, heartbeat, keep alive, "
+    "acknowledgement, error condition, RF energy, dBm, micro watts, mWh, PMIC, PCB, "
+    "resistor, 47k, capacitor, charge beacon, base station, TXRX, antenna, firmware, "
+    "prototyping, hardware, software, IoT, cloud, API."
 )
+
+# Palabras finales que indican que la frase en inglés aún NO terminó (cola sintáctica colgada)
+_INCOMPLETE_TAILS = {
+    # Preposiciones
+    "to", "with", "of", "in", "on", "for", "at", "about", "into", "from", "by", "as",
+    "than", "through", "over", "under", "between", "against", "without", "around",
+    # Conjunciones y subordinadores
+    "and", "but", "or", "so", "because", "that", "which", "who", "where", "when",
+    "while", "if", "unless", "although", "since", "until", "whether",
+    # Artículos y determinantes
+    "the", "a", "an", "this", "these", "those", "my", "your", "our", "their", "its",
+    "his", "her", "some", "any", "every", "each", "another",
+    # Auxiliares y verbos colgados
+    "is", "are", "was", "were", "be", "been", "being", "have", "has", "had", "will",
+    "would", "can", "could", "should", "shall", "may", "might", "must", "do", "does",
+    "did", "going", "gonna", "wanna", "gotta", "i'm", "we're", "you're", "they're",
+    "it's", "that's", "there's", "we've", "i've", "don't", "doesn't", "didn't",
+    "won't", "can't", "couldn't", "wouldn't", "shouldn't",
+    # Muletillas
+    "um", "uh", "uhh", "umm", "like", "well",
+}
+
+
+def is_sentence_complete(text_en: str) -> bool:
+    """
+    Detector ligero de cierre de frase en inglés (< 0.2 ms en CPU):
+    Evalúa puntuación terminal y descarta frases con cola sintáctica colgada
+    (preposiciones, artículos, conjunciones, auxiliares o puntos suspensivos).
+    """
+    if not text_en:
+        return True
+    s = text_en.strip()
+    if not s:
+        return True
+    if s.endswith("...") or s.endswith(",") or s.endswith("-") or s.endswith(":") or s.endswith(";"):
+        return False
+
+    has_terminal_punct = s[-1] in ".?!"
+    tokens = re.findall(r"[A-Za-z0-9']+", s.lower())
+    if not tokens:
+        return True
+
+    last_word = tokens[-1]
+    if last_word in _INCOMPLETE_TAILS:
+        return False
+
+    # Frase muy corta (1-2 palabras) sin puntuación final clara suele ser inicio interrumpido
+    if len(tokens) <= 2 and not has_terminal_punct:
+        return False
+
+    return has_terminal_punct or len(tokens) >= 6
 
 _HALLUCINATIONS = {
     ".", "..", "...", "you", "thank you.", "thank you", "bye.",
@@ -81,16 +155,20 @@ class LiveTranscriber:
         audio_queue: queue.Queue,
         model_size: str = "base.en",
         sample_rate: int = 16000,
-        latency_mode: str = "ultra_fast",
+        latency_mode: str = "sentence_complete",
+        custom_glossary: str = "",
         on_subtitle_ready: Optional[Callable[[str, str, str], None]] = None,
+        on_draft_ready: Optional[Callable[[str, str, str], None]] = None,
         on_status: Optional[Callable[[str], None]] = None,
         logger: Optional[TranscriptLogger] = None
     ):
         self.audio_queue = audio_queue
         self.model_size = model_size
         self.sample_rate = sample_rate
-        self.latency_mode = latency_mode if latency_mode in LATENCY_PRESETS else "ultra_fast"
+        self.latency_mode = latency_mode if latency_mode in LATENCY_PRESETS else "sentence_complete"
+        self.custom_glossary = (custom_glossary or "").strip()
         self.on_subtitle_ready = on_subtitle_ready
+        self.on_draft_ready = on_draft_ready
         self.on_status = on_status
         self.logger = logger
 
@@ -113,9 +191,23 @@ class LiveTranscriber:
         self._drain_on_stop = False
         self._last_context_en = ""
         self._last_emitted_en = ""
+        self._pending_audio: Optional[np.ndarray] = None
+        self._pending_started_at: float = 0.0
         self._audio_thread: Optional[threading.Thread] = None
         self._worker_thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
+        self._model_lock = threading.Lock()
+
+    def set_custom_glossary(self, glossary: str):
+        self.custom_glossary = (glossary or "").strip()
+
+    def _build_initial_prompt(self) -> str:
+        parts = [_TECH_PROMPT_EN]
+        if self.custom_glossary:
+            parts.append(f"Glossary: {self.custom_glossary}")
+        if self._last_context_en:
+            parts.append(self._last_context_en[-140:])
+        return " ".join(parts).strip()
 
     def update_status(self, msg: str):
         if self.on_status:
@@ -290,14 +382,24 @@ class LiveTranscriber:
         if worker_t is not None and worker_t.is_alive():
             worker_t.join(timeout=timeout)
 
-    def start_new_session(self) -> Optional[str]:
-        """Reinicia el identificador de interlocutores y abre un nuevo archivo .txt de transcripción."""
+    def start_new_session(self, metadata: Optional[Dict[str, Any]] = None) -> Optional[str]:
+        """Reinicia el identificador de interlocutores y abre una nueva sesión (.md + .txt + .wav)."""
         self.speaker_identifier.reset()
         self._last_context_en = ""
         self._last_emitted_en = ""
+        self._pending_audio = None
+        self._pending_started_at = 0.0
         if self.logger:
-            return self.logger.new_session()
+            return self.logger.new_session(metadata=metadata)
         return None
+
+    def flush_pending_sentence(self):
+        """Consolida de inmediato cualquier frase incompleta retenida en buffer al detener grabación."""
+        pending = self._pending_audio
+        self._pending_audio = None
+        self._pending_started_at = 0.0
+        if pending is not None and len(pending) >= int(0.45 * self.target_rate_safe()):
+            self._transcribe_and_emit(pending, pause_duration=2.0, is_draft=False, force_commit=True)
 
     def change_model_size(self, new_model_size: str):
         """Permite cambiar entre 'tiny.en', 'base.en' o 'small.en'."""
@@ -318,14 +420,16 @@ class LiveTranscriber:
         pre_roll = deque(maxlen=2)
         silence_duration = 0.0
         speech_duration = 0.0
+        since_last_draft = 0.0
         peak_est = 0.05
 
         while self.is_running or (self._drain_on_stop and not self.audio_queue.empty()):
-            preset = LATENCY_PRESETS.get(self.latency_mode, LATENCY_PRESETS["ultra_fast"])
+            preset = LATENCY_PRESETS.get(self.latency_mode, LATENCY_PRESETS["sentence_complete"])
             silence_threshold = preset["silence_rms"]
             min_speech = preset["min_speech"]
             max_speech = preset["max_speech"]
             pause_trigger = preset["pause_trigger"]
+            draft_interval = float(preset.get("draft_interval", 0.0))
 
             try:
                 chunk = self.audio_queue.get(timeout=0.08)
@@ -350,8 +454,10 @@ class LiveTranscriber:
                 if not buffer_chunks:
                     buffer_chunks.extend(list(pre_roll))
                     pre_roll.clear()
+                    since_last_draft = 0.0
                 buffer_chunks.append(chunk)
                 speech_duration += chunk_duration
+                since_last_draft += chunk_duration
                 silence_duration = 0.0
             else:
                 if buffer_chunks:
@@ -361,8 +467,23 @@ class LiveTranscriber:
                         buffer_chunks.clear()
                         speech_duration = 0.0
                         silence_duration = 0.0
+                        since_last_draft = 0.0
                 else:
                     pre_roll.append(chunk)
+
+            # Etapa 1 (Borrador provisional en pantalla mientras el hablante sigue hablando)
+            if (
+                draft_interval > 0.0
+                and self.on_draft_ready is not None
+                and buffer_chunks
+                and speech_duration >= 1.25
+                and since_last_draft >= draft_interval
+                and silence_duration < pause_trigger
+                and self._transcribe_queue.empty()
+            ):
+                since_last_draft = 0.0
+                draft_audio = np.concatenate(buffer_chunks)
+                self._transcribe_queue.put((draft_audio, silence_duration, True))
 
             should_transcribe = False
             cut_by_max = False
@@ -386,16 +507,19 @@ class LiveTranscriber:
                         buffer_chunks = [carry_over]
                         speech_duration = len(carry_over) / sr
                         silence_duration = 0.0
+                        since_last_draft = 0.0
                     else:
                         full_audio = raw_buffer
                         buffer_chunks = []
                         speech_duration = 0.0
                         silence_duration = 0.0
+                        since_last_draft = 0.0
                 else:
                     full_audio = raw_buffer
                     buffer_chunks = []
                     speech_duration = 0.0
                     silence_duration = 0.0
+                    since_last_draft = 0.0
 
                 if self._transcribe_queue.full():
                     try:
@@ -403,12 +527,12 @@ class LiveTranscriber:
                     except queue.Empty:
                         pass
 
-                self._transcribe_queue.put((full_audio, pause_time))
+                self._transcribe_queue.put((full_audio, pause_time, False))
 
         if buffer_chunks and speech_duration >= 0.45:
             full_audio = np.concatenate(buffer_chunks)
             if not self._transcribe_queue.full():
-                self._transcribe_queue.put((full_audio, silence_duration))
+                self._transcribe_queue.put((full_audio, silence_duration, False))
 
     def _transcription_worker_loop(self):
         """Hilo consumidor de inferencia neuronal Whisper + Diarización + Traducción."""
@@ -424,26 +548,21 @@ class LiveTranscriber:
             if not self.whisper_model or not self.is_model_loaded:
                 continue
 
-            audio, pause_time = item
-            self._transcribe_and_emit(audio, pause_time)
+            if len(item) == 3:
+                audio, pause_time, is_draft = item
+            else:
+                audio, pause_time = item
+                is_draft = False
 
-    def _transcribe_and_emit(self, audio: np.ndarray, pause_duration: float):
-        """Ejecuta acondicionamiento, identificación de hablante, Whisper y traducción."""
-        try:
-            conditioned_audio = self._condition_and_normalize_audio(audio)
+            self._transcribe_and_emit(audio, pause_time, is_draft=is_draft)
 
-            speaker = self.speaker_identifier.identify_speaker(
+    def _run_whisper_on_audio(self, conditioned_audio: np.ndarray, beam_size: int = 2, vad_filter: bool = False):
+        prompt_ctx = self._build_initial_prompt()
+        with self._model_lock:
+            segments, _info = self.whisper_model.transcribe(
                 conditioned_audio,
-                sample_rate=self.sample_rate,
-                pause_duration=pause_duration
-            )
-
-            prev_ctx = self._last_context_en[-140:] if self._last_context_en else ""
-            prompt_ctx = f"{_TECH_PROMPT_EN} {prev_ctx}".strip()
-            segments, info = self.whisper_model.transcribe(
-                conditioned_audio,
-                beam_size=2,
-                best_of=2,
+                beam_size=beam_size,
+                best_of=max(1, beam_size),
                 language="en",
                 initial_prompt=prompt_ctx,
                 condition_on_previous_text=False,
@@ -454,9 +573,8 @@ class LiveTranscriber:
                 log_prob_threshold=-1.0,
                 compression_ratio_threshold=2.0,
                 no_speech_threshold=0.6,
-                vad_filter=False
+                vad_filter=vad_filter
             )
-
             text_en_list = []
             logprobs = []
             no_speech_probs = []
@@ -473,13 +591,87 @@ class LiveTranscriber:
                 text_en_list.append(text_clean)
                 logprobs.append(getattr(seg, "avg_logprob", -0.5))
                 no_speech_probs.append(getattr(seg, "no_speech_prob", 0.1))
+        return " ".join(text_en_list).strip(), logprobs, no_speech_probs
 
-            if not text_en_list:
+    def _transcribe_and_emit(
+        self,
+        audio: np.ndarray,
+        pause_duration: float,
+        is_draft: bool = False,
+        force_commit: bool = False
+    ):
+        """
+        Pipeline en 2 etapas:
+        - Borrador provisional (is_draft=True): respuesta rápida en pantalla sin escribir a disco.
+        - Consolidación de frase completa (is_draft=False): combina audio pendiente si la cláusula
+          estaba incompleta, traduce oración por oración y reemplaza el borrador en vivo.
+        """
+        try:
+            preset = LATENCY_PRESETS.get(self.latency_mode, LATENCY_PRESETS["sentence_complete"])
+            sr = self.target_rate_safe()
+
+            if is_draft:
+                combined = np.concatenate([self._pending_audio, audio]) if self._pending_audio is not None else audio
+                # Evitar saturar la CPU re-transcribiendo borradores largos (> 7s): esperar al cierre final
+                if len(combined) / float(sr) > 7.0:
+                    return
+                conditioned = self._condition_and_normalize_audio(combined)
+                full_text_en, _, _ = self._run_whisper_on_audio(conditioned, beam_size=1)
+                if not full_text_en or _is_repetitive_hallucination(full_text_en):
+                    return
+                speaker = self.speaker_identifier.identify_speaker(
+                    conditioned, sample_rate=self.sample_rate, pause_duration=pause_duration
+                )
+                draft_es = self.translator.translate_en_to_es(full_text_en, beam_size=1)
+                if self.on_draft_ready:
+                    self.on_draft_ready(speaker, full_text_en, draft_es)
                 return
 
-            full_text_en = " ".join(text_en_list).strip()
-            if _is_repetitive_hallucination(full_text_en):
+            # Consolidación: si había audio de cláusula incompleta, re-transcribir juntos
+            if self._pending_audio is not None:
+                combined_audio = np.concatenate([self._pending_audio, audio])
+            else:
+                combined_audio = audio
+
+            conditioned_audio = self._condition_and_normalize_audio(combined_audio)
+            speaker = self.speaker_identifier.identify_speaker(
+                conditioned_audio,
+                sample_rate=self.sample_rate,
+                pause_duration=pause_duration
+            )
+
+            commit_beam = int(preset.get("beam_size", 3))
+            full_text_en, logprobs, no_speech_probs = self._run_whisper_on_audio(
+                conditioned_audio, beam_size=commit_beam
+            )
+
+            if not full_text_en or _is_repetitive_hallucination(full_text_en):
+                self._pending_audio = None
                 return
+
+            combined_sec = len(combined_audio) / float(sr)
+            use_semantic_hold = (self.latency_mode in ("sentence_complete", "balanced", "extended"))
+
+            # Si la frase en inglés aún está incompleta, retener audio (tope 8.5s) y mostrar como borrador en vivo
+            if (
+                use_semantic_hold
+                and not force_commit
+                and not is_sentence_complete(full_text_en)
+                and combined_sec < 8.5
+                and pause_duration < 1.5
+            ):
+                self._pending_audio = combined_audio.astype(np.float32)
+                if self._pending_started_at == 0.0:
+                    self._pending_started_at = time.time()
+                draft_es = self.translator.translate_en_to_es(full_text_en, beam_size=1)
+                if self.on_draft_ready:
+                    self.on_draft_ready(speaker, full_text_en, draft_es)
+                return
+
+            # Frase completa lista -> consolidar y limpiar buffer pendiente
+            self._pending_audio = None
+            self._pending_started_at = 0.0
+
             if full_text_en.lower() == self._last_emitted_en.lower():
                 return
 
@@ -489,7 +681,7 @@ class LiveTranscriber:
             if mean_logprob > -0.85 and max_no_speech < 0.45:
                 self._last_context_en = (self._last_context_en + " " + full_text_en).strip()[-240:]
 
-            full_text_es = self.translator.translate_en_to_es(full_text_en)
+            full_text_es = self.translator.translate_en_to_es(full_text_en, beam_size=commit_beam)
 
             if self.logger:
                 self.logger.log_entry(speaker, full_text_en, full_text_es)
@@ -497,5 +689,106 @@ class LiveTranscriber:
             if self.on_subtitle_ready:
                 self.on_subtitle_ready(speaker, full_text_en, full_text_es)
 
-        except Exception:
-            pass
+        except Exception as e:
+            logger.warning("Error en _transcribe_and_emit: %s", e)
+
+    def refine_from_wav(
+        self,
+        wav_path: str,
+        on_progress: Optional[Callable[[str], None]] = None,
+        on_done: Optional[Callable[[bool, str, List[tuple]], None]] = None,
+    ):
+        """
+        Re-transcribe y re-traduce un archivo .wav grabado completo usando beam_size=5,
+        VAD integrado y contexto completo para generar una versión refinada de máxima fidelidad.
+        """
+        def _worker():
+            try:
+                if not wav_path or not os.path.exists(wav_path):
+                    if on_done:
+                        on_done(False, "No se encontró archivo .wav para refinar.", [])
+                    return
+                if not self.whisper_model or not self.is_model_loaded:
+                    if on_done:
+                        on_done(False, "El modelo Whisper aún no está cargado.", [])
+                    return
+
+                if on_progress:
+                    on_progress("Refinando transcripción desde audio .wav...")
+
+                with wave.open(wav_path, "rb") as wf:
+                    sr = wf.getframerate()
+                    n_ch = wf.getnchannels()
+                    raw = wf.readframes(wf.getnframes())
+                audio = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+                if n_ch > 1:
+                    audio = audio.reshape(-1, n_ch).mean(axis=1)
+                if sr != 16000 and len(audio) > 0:
+                    gcd = np.gcd(sr, 16000)
+                    audio = scipy_signal.resample_poly(audio, 16000 // gcd, sr // gcd).astype(np.float32)
+
+                conditioned = self._condition_and_normalize_audio(audio)
+                prompt_ctx = self._build_initial_prompt()
+
+                with self._model_lock:
+                    segments, _info = self.whisper_model.transcribe(
+                        conditioned,
+                        beam_size=5,
+                        best_of=5,
+                        language="en",
+                        initial_prompt=prompt_ctx,
+                        condition_on_previous_text=True,
+                        temperature=0.0,
+                        repetition_penalty=1.12,
+                        no_repeat_ngram_size=3,
+                        vad_filter=True,
+                    )
+                    seg_texts = [s.text.strip() for s in segments if s.text and s.text.strip() and not _is_repetitive_hallucination(s.text.strip())]
+
+                if not seg_texts:
+                    if on_done:
+                        on_done(False, "No se detectó habla utilizable en el archivo .wav.", [])
+                    return
+
+                # Agrupar segmentos en oraciones completas antes de traducir
+                pairs: List[tuple] = []
+                buf_en = ""
+                for txt in seg_texts:
+                    buf_en = (buf_en + " " + txt).strip() if buf_en else txt
+                    if is_sentence_complete(buf_en) or len(buf_en) >= 220:
+                        es = self.translator.translate_en_to_es(buf_en, beam_size=3)
+                        pairs.append((buf_en, es))
+                        buf_en = ""
+                if buf_en:
+                    es = self.translator.translate_en_to_es(buf_en, beam_size=3)
+                    pairs.append((buf_en, es))
+
+                # Guardar versión refinada .md junto al .wav
+                base, _ = os.path.splitext(wav_path)
+                refined_md = f"{base}_refinado.md"
+                lines = [
+                    "---",
+                    'titulo: "Transcripción y Traducción Refinada (Desde Audio .wav)"',
+                    f'modelo_ia: "{self.model_size}"',
+                    f'archivo_audio: "{os.path.basename(wav_path)}"',
+                    "beam_size: 5",
+                    "---",
+                    "",
+                    "# Transcripción y Traducción Refinada",
+                    "",
+                ]
+                for en_s, es_s in pairs:
+                    lines.append(f"**ES:** {es_s}")
+                    lines.append(f"> *EN:* {en_s}")
+                    lines.append("")
+
+                with open(refined_md, "w", encoding="utf-8") as f:
+                    f.write("\n".join(lines))
+
+                if on_done:
+                    on_done(True, refined_md, pairs)
+            except Exception as e:
+                if on_done:
+                    on_done(False, f"Error al refinar audio: {e}", [])
+
+        threading.Thread(target=_worker, daemon=True).start()

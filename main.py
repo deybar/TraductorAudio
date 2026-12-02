@@ -8,7 +8,9 @@ Guarda automáticamente la conversación con identificación de interlocutores e
 
 import os
 import sys
+import time
 import queue
+import threading
 import logging
 from typing import Dict, Any
 
@@ -40,7 +42,8 @@ from PyQt6.QtGui import QIcon, QPixmap, QPainter, QColor, QFont
 from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 
 from theme_config import load_config, save_config, get_theme_data, THEMES
-from audio_capture import AudioCaptureManager
+from audio_capture import AudioCaptureManager, SystemMicController
+from audio_recorder import AudioStreamRecorder
 from transcriber_engine import LiveTranscriber
 from transcript_logger import TranscriptLogger
 from subtitle_window import SubtitleWindow
@@ -102,8 +105,11 @@ def create_audio_tray_icon(theme_key: str = "dark_carbon") -> QPixmap:
 
 class SignalBridge(QObject):
     subtitle_received = pyqtSignal(str, str, str)  # speaker, text_en, text_es
+    draft_received = pyqtSignal(str, str, str)     # speaker, draft_en, draft_es
     audio_level_received = pyqtSignal(float)
     status_received = pyqtSignal(str)
+    recording_stopped = pyqtSignal(str)  # saved_path or ""
+    refine_finished = pyqtSignal(bool, str)  # ok, msg_or_path
 
 class ApplicationManager:
     def __init__(self, app: QApplication):
@@ -114,24 +120,33 @@ class ApplicationManager:
         # Cola de transferencia entre hilos de audio e IA
         self.audio_queue = queue.Queue(maxsize=300)
 
-        # 1. Registrador de texto
-        self.logger_txt = TranscriptLogger(base_dir=self.config.get("transcripts_dir", "transcripciones"))
+        # 1. Registrador de transcripción (.md principal + .txt respaldo + ruta .wav)
+        self.logger_txt = TranscriptLogger(
+            base_dir=self.config.get("transcripts_dir", "transcripciones"),
+            auto_init=False
+        )
+
+        # 1b. Grabador de audio en streaming (.wav 16kHz PCM)
+        self.recorder = AudioStreamRecorder(sample_rate=16000, channels=1)
 
         # 2. Captura de audio WASAPI Loopback / Micrófono
         self.audio_capture = AudioCaptureManager(
             audio_queue=self.audio_queue,
             sample_rate=16000,
             on_level_changed=lambda lvl: self.bridge.audio_level_received.emit(lvl),
-            on_status=lambda msg: self.bridge.status_received.emit(msg)
+            on_status=lambda msg: self.bridge.status_received.emit(msg),
+            recorder=self.recorder,
         )
 
-        # 3. Transcriptor y Traductor Local
+        # 3. Transcriptor y Traductor Local (2 etapas: borrador en vivo + consolidación de frase completa)
         self.transcriber = LiveTranscriber(
             audio_queue=self.audio_queue,
             model_size=self.config.get("model_size", "base.en"),
             sample_rate=16000,
-            latency_mode=self.config.get("latency_mode", "ultra_fast"),
+            latency_mode=self.config.get("latency_mode", "sentence_complete"),
+            custom_glossary=self.config.get("custom_glossary", ""),
             on_subtitle_ready=lambda spk, en, es: self.bridge.subtitle_received.emit(spk, en, es),
+            on_draft_ready=lambda spk, en, es: self.bridge.draft_received.emit(spk, en, es),
             on_status=lambda msg: self.bridge.status_received.emit(msg),
             logger=self.logger_txt
         )
@@ -139,20 +154,35 @@ class ApplicationManager:
         # 4. Ventana Flotante de Subtítulos
         self.subtitle_win = SubtitleWindow(self.config)
 
+        # Sincronizar estado inicial de mute del micrófono con Windows
+        initial_mic_muted = SystemMicController.get_mute()
+        if initial_mic_muted is not None:
+            self.subtitle_win.set_mic_muted_state(initial_mic_muted)
+            self.audio_capture.set_mic_muted(initial_mic_muted)
+
         # Conectar señales seguras entre hilos y la interfaz gráfica Qt
         self.bridge.subtitle_received.connect(self.subtitle_win.add_subtitle)
+        self.bridge.draft_received.connect(self.subtitle_win.set_draft_subtitle)
         self.bridge.audio_level_received.connect(self.subtitle_win.update_audio_activity)
         self.bridge.status_received.connect(self._handle_status_update)
+        self.bridge.recording_stopped.connect(self._on_recording_stopped_ui)
+        self.bridge.refine_finished.connect(self._on_refine_finished_ui)
 
         # Conectar controles de la interfaz
+        self.subtitle_win.start_recording_requested.connect(self._handle_start_recording)
+        self.subtitle_win.stop_recording_requested.connect(self._handle_stop_recording)
+        self.subtitle_win.toggle_mic_mute_requested.connect(self._handle_mic_mute)
         self.subtitle_win.toggle_pause_requested.connect(self._toggle_pause)
         self.subtitle_win.toggle_source_requested.connect(self._toggle_source)
-        self.subtitle_win.new_session_requested.connect(self._handle_new_session)
         self.subtitle_win.open_file_requested.connect(self.logger_txt.open_current_file)
+        self.subtitle_win.open_audio_requested.connect(self.logger_txt.open_current_audio)
+        self.subtitle_win.open_txt_backup_requested.connect(self.logger_txt.open_current_txt_backup)
         self.subtitle_win.open_folder_requested.connect(self.logger_txt.open_folder)
         self.subtitle_win.theme_changed.connect(self._on_theme_changed)
         self.subtitle_win.latency_mode_changed.connect(self._handle_latency_mode_changed)
         self.subtitle_win.model_changed.connect(self._handle_model_changed)
+        self.subtitle_win.glossary_changed.connect(self._handle_glossary_changed)
+        self.subtitle_win.refine_wav_requested.connect(self._handle_refine_wav)
 
         self._setup_tray()
 
@@ -181,13 +211,18 @@ class ApplicationManager:
         self.act_show = tray_menu.addAction("👁️ Mostrar / Ocultar Subtítulos")
         self.act_show.triggered.connect(self._toggle_window_visibility)
 
+        # Acción Iniciar / Detener Grabación
+        self.act_record = tray_menu.addAction("⏺ Iniciar grabación")
+        self.act_record.triggered.connect(self.subtitle_win._on_record_clicked)
+
+        # Acción Silenciar / Activar Micrófono
+        mic_label = "🔇 Activar micrófono" if self.subtitle_win.is_mic_muted else "🎤 Silenciar micrófono"
+        self.act_mic_mute = tray_menu.addAction(mic_label)
+        self.act_mic_mute.triggered.connect(self.subtitle_win._on_mic_mute_clicked)
+
         # Acción Pausar/Reanudar
         self.act_pause = tray_menu.addAction("⏸️ Pausar traducción")
         self.act_pause.triggered.connect(self.subtitle_win._on_pause_clicked)
-
-        # Acción Nueva Sesión
-        self.act_new_session = tray_menu.addAction("➕ Iniciar nueva sesión (.txt)")
-        self.act_new_session.triggered.connect(self.subtitle_win._on_new_session_clicked)
 
         # Acción Cambiar Fuente
         self.act_source = tray_menu.addAction("🔊 Cambiar Fuente (PC / Mic)")
@@ -195,9 +230,17 @@ class ApplicationManager:
 
         tray_menu.addSeparator()
 
-        # Abrir archivo .txt actual
-        act_open_txt = tray_menu.addAction("📄 Abrir transcripción actual (.txt)")
-        act_open_txt.triggered.connect(self.logger_txt.open_current_file)
+        # Abrir archivo .md actual
+        act_open_md = tray_menu.addAction("📄 Abrir transcripción actual (.md)")
+        act_open_md.triggered.connect(self.logger_txt.open_current_file)
+
+        # Reproducir audio .wav actual
+        act_open_wav = tray_menu.addAction("🎵 Reproducir audio actual (.wav)")
+        act_open_wav.triggered.connect(self.logger_txt.open_current_audio)
+
+        # Abrir respaldo .txt
+        act_open_txt = tray_menu.addAction("📝 Abrir respaldo en texto (.txt)")
+        act_open_txt.triggered.connect(self.logger_txt.open_current_txt_backup)
 
         # Abrir carpeta
         act_open_dir = tray_menu.addAction("📁 Abrir carpeta de transcripciones")
@@ -224,22 +267,80 @@ class ApplicationManager:
             self.activate_window()
 
     def activate_window(self):
-        self.subtitle_win.show()
-        self.subtitle_win.raise_()
-        self.subtitle_win.activateWindow()
+        self.subtitle_win.desktop_controller.bring_to_current_desktop_and_screen(
+            activate=True,
+            prefer_cursor_screen=False,
+        )
 
     def _toggle_pause(self):
         is_paused = self.subtitle_win.is_paused
         self.audio_capture.set_paused(is_paused)
+        self.recorder.set_paused(is_paused)
         self.act_pause.setText("▶️ Reanudar traducción" if is_paused else "⏸️ Pausar traducción")
 
     def _toggle_source(self):
         src = self.subtitle_win.current_source
-        self.audio_capture.start(source=src)
+        if self.subtitle_win.is_recording:
+            self.audio_capture.start(source=src)
 
-    def _handle_new_session(self):
-        new_file = self.transcriber.start_new_session()
-        logger.info(f"Nueva sesión de transcripción iniciada: {new_file}")
+    def _handle_start_recording(self):
+        src = self.subtitle_win.current_source
+        meta = {
+            "audio_source": src,
+            "model_size": self.config.get("model_size", "base.en"),
+            "latency_mode": self.config.get("latency_mode", "ultra_fast"),
+        }
+        new_md_file = self.transcriber.start_new_session(metadata=meta)
+        wav_path = self.logger_txt.get_current_wav_filepath()
+        if wav_path:
+            self.recorder.start_recording(wav_path, sample_rate=16000, channels=1)
+        self.audio_capture.set_paused(False)
+        self.audio_capture.start(source=src)
+        self.act_record.setText("⏹ Detener grabación")
+        self.act_pause.setText("⏸️ Pausar traducción")
+        logger.info(f"Grabación iniciada. Markdown: {new_md_file} | Audio: {wav_path}")
+
+    def _handle_stop_recording(self):
+        def _do_stop():
+            t0 = time.perf_counter()
+            self.audio_capture.stop()
+            self.transcriber.flush_pending_sentence()
+            audio_meta = self.recorder.stop_recording() or {}
+            duration_sec = audio_meta.get("duration_sec")
+            audio_saved = bool(audio_meta.get("filepath"))
+            saved_path = self.logger_txt.finalize_session(
+                duration_sec=duration_sec,
+                audio_saved=audio_saved,
+            ) or ""
+            # Pequeño tiempo mínimo para que el estado amarillo 'Deteniendo...' sea perceptible
+            elapsed = time.perf_counter() - t0
+            if elapsed < 0.30:
+                time.sleep(0.30 - elapsed)
+            self.bridge.recording_stopped.emit(saved_path)
+
+        threading.Thread(target=_do_stop, daemon=True).start()
+
+    def _on_recording_stopped_ui(self, saved_path: str):
+        self.subtitle_win.clear_draft_subtitle()
+        self.subtitle_win.finish_stopping_recording()
+        self.act_record.setText("⏺ Iniciar grabación")
+        self.act_pause.setText("⏸️ Pausar traducción")
+        if saved_path:
+            filename = os.path.basename(saved_path)
+            logger.info(f"Grabación detenida y guardada en: {saved_path} (+ .wav y respaldo .txt)")
+            self.subtitle_win.add_subtitle(
+                "Sistema",
+                f"Recording stopped and saved to {filename} (+ .wav audio & .txt backup).",
+                f"Grabación detenida y guardada en {filename} (+ audio .wav y respaldo .txt)."
+            )
+        else:
+            logger.info("Grabación detenida.")
+
+    def _handle_mic_mute(self, muted: bool):
+        self.audio_capture.set_mic_muted(muted)
+        SystemMicController.set_mute(muted)
+        self.act_mic_mute.setText("🔇 Activar micrófono" if muted else "🎤 Silenciar micrófono")
+        logger.info(f"Micrófono {'silenciado (mute)' if muted else 'activado'}.")
 
     def _on_theme_changed(self, theme_key: str):
         self.tray.setIcon(QIcon(create_audio_tray_icon(theme_key)))
@@ -251,6 +352,56 @@ class ApplicationManager:
     def _handle_model_changed(self, model_key: str):
         self.transcriber.change_model_size(model_key)
         logger.info(f"Modelo de voz actualizado a: {model_key}")
+
+    def _handle_glossary_changed(self, glossary: str):
+        self.transcriber.set_custom_glossary(glossary)
+        count = len([w for w in glossary.replace("\n", ",").split(",") if w.strip()])
+        logger.info(f"Glosario técnico actualizado ({count} términos).")
+        self.subtitle_win.add_subtitle(
+            "Sistema",
+            f"Technical glossary updated ({count} terms).",
+            f"Glosario técnico actualizado ({count} términos)."
+        )
+
+    def _handle_refine_wav(self):
+        wav_path = self.logger_txt.get_current_wav_filepath()
+        if not wav_path or not os.path.exists(wav_path):
+            wav_path = self.logger_txt._find_latest_with_ext((".wav",))
+        if not wav_path:
+            self.subtitle_win.add_subtitle(
+                "Sistema",
+                "No recorded .wav file found to refine.",
+                "No se encontró ningún archivo .wav grabado para refinar."
+            )
+            return
+
+        self.subtitle_win.add_subtitle(
+            "Sistema",
+            f"Refining transcription from {os.path.basename(wav_path)} (beam=5)...",
+            f"Refinando transcripción desde {os.path.basename(wav_path)} (alta precisión)..."
+        )
+        self.transcriber.refine_from_wav(
+            wav_path,
+            on_progress=lambda msg: self.bridge.status_received.emit(msg),
+            on_done=lambda ok, info, _pairs: self.bridge.refine_finished.emit(ok, info),
+        )
+
+    def _on_refine_finished_ui(self, ok: bool, info: str):
+        if ok:
+            filename = os.path.basename(info)
+            logger.info(f"Transcripción refinada guardada en: {info}")
+            self.subtitle_win.add_subtitle(
+                "Sistema",
+                f"Refined transcription saved to {filename}.",
+                f"Transcripción refinada guardada en {filename}."
+            )
+            try:
+                os.startfile(info)
+            except Exception:
+                pass
+        else:
+            logger.warning(f"No se pudo refinar audio: {info}")
+            self.subtitle_win.add_subtitle("Sistema", info, info)
 
     def _handle_status_update(self, msg: str):
         logger.info(f"Estado: {msg}")
@@ -264,14 +415,14 @@ class ApplicationManager:
             if success:
                 logger.info("Modelos de IA listos. Iniciando bucle de transcripción...")
                 self.transcriber.start()
-                # 2. Iniciar captura de audio WASAPI
-                src = self.config.get("audio_source", "loopback")
-                self.audio_capture.start(source=src)
+                if self.subtitle_win.is_recording and not self.audio_capture.is_running:
+                    src = self.subtitle_win.current_source
+                    self.audio_capture.start(source=src)
                 # Mensaje de bienvenida en subtítulos
                 QTimer.singleShot(500, lambda: self.subtitle_win.add_subtitle(
                     "Sistema",
-                    "Audio translator ready. Speak or play sound on your PC to see subtitles.",
-                    "Traductor de audio listo. Habla o reproduce sonido en tu PC para ver subtítulos."
+                    "Audio translator ready. Click 'Iniciar grabación' to start.",
+                    "Traductor de audio listo. Haz clic en 'Iniciar grabación' para comenzar."
                 ))
             else:
                 logger.error(f"Fallo al cargar modelos: {msg}")
@@ -286,6 +437,14 @@ class ApplicationManager:
     def _quit(self):
         logger.info("Cerrando Traductor de Audio...")
         self.audio_capture.stop()
+        if self.subtitle_win.is_recording:
+            audio_meta = self.recorder.stop_recording() or {}
+            self.logger_txt.finalize_session(
+                duration_sec=audio_meta.get("duration_sec"),
+                audio_saved=bool(audio_meta.get("filepath")),
+            )
+        else:
+            self.recorder.stop_recording()
         self.transcriber.stop()
         self.subtitle_win.save_current_geometry()
         self.app.quit()

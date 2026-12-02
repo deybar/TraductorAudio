@@ -1,28 +1,45 @@
 """
-Registro automático de transcripciones y traducciones en archivos .txt.
+Registro automático de transcripciones y traducciones en formato principal Markdown (.md)
+con metadatos YAML, respaldo sincronizado en texto plano (.txt) y ruta de audio (.wav).
 Organiza las conversaciones con marcas de tiempo e identificación del interlocutor.
 """
 
 import os
-import sys
 import time
 import threading
 from datetime import datetime
-from typing import Optional
+from typing import Optional, Dict, Any
+
+
+def _format_duration(seconds: Optional[float]) -> str:
+    if seconds is None or seconds < 0:
+        return "00:00"
+    total = int(round(seconds))
+    h, rem = divmod(total, 3600)
+    m, s = divmod(rem, 60)
+    if h > 0:
+        return f"{h:02d}:{m:02d}:{s:02d}"
+    return f"{m:02d}:{s:02d}"
+
 
 class TranscriptLogger:
-    def __init__(self, base_dir: str = "transcripciones"):
+    def __init__(self, base_dir: str = "transcripciones", auto_init: bool = True):
         self.base_dir = os.path.abspath(base_dir)
-        self.current_filepath: Optional[str] = None
+        self.current_filepath: Optional[str] = None      # Principal: .md
+        self.current_txt_filepath: Optional[str] = None  # Respaldo: .txt
+        self.current_wav_filepath: Optional[str] = None  # Audio sincronizado: .wav
         self._lock = threading.Lock()
 
         # Rastreador del último interlocutor para formato continuo
         self._last_speaker: Optional[str] = None
         self._last_time: float = 0.0
         self._current_es_len: int = 0
+        self._entry_count: int = 0
+        self._session_metadata: Dict[str, Any] = {}
 
         self._ensure_dir()
-        self._init_session_file()
+        if auto_init:
+            self._init_session_files()
 
     def _ensure_dir(self):
         if not os.path.exists(self.base_dir):
@@ -31,53 +48,113 @@ class TranscriptLogger:
             except Exception as e:
                 print(f"[ERROR] No se pudo crear carpeta de transcripciones: {e}")
 
-    def _init_session_file(self):
+    def _init_session_files(self, metadata: Optional[Dict[str, Any]] = None):
         self._ensure_dir()
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        filename = f"transcripcion_{timestamp}.txt"
-        self.current_filepath = os.path.join(self.base_dir, filename)
+        now = datetime.now()
+        timestamp = now.strftime("%Y%m%d_%H%M%S")
+        base_name = f"transcripcion_{timestamp}"
 
+        self.current_filepath = os.path.join(self.base_dir, f"{base_name}.md")
+        self.current_txt_filepath = os.path.join(self.base_dir, f"{base_name}.txt")
+        self.current_wav_filepath = os.path.join(self.base_dir, f"{base_name}.wav")
+        self._entry_count = 0
+
+        meta = dict(metadata or {})
+        self._session_metadata = meta
+
+        audio_source = meta.get("audio_source", "loopback")
+        source_label = "Micrófono" if audio_source == "microphone" else "Audio del PC (WASAPI Loopback)"
+        model_size = meta.get("model_size", "base.en")
+        latency_mode = meta.get("latency_mode", "ultra_fast")
+        wav_name = os.path.basename(self.current_wav_filepath)
+        txt_name = os.path.basename(self.current_txt_filepath)
+
+        # 1. Encabezado Markdown con frontmatter YAML y metadatos ricos
+        md_header = (
+            "---\n"
+            'titulo: "Transcripción y Traducción en Tiempo Real"\n'
+            f'fecha: "{now.strftime("%Y-%m-%d")}"\n'
+            f'hora_inicio: "{now.strftime("%H:%M:%S")}"\n'
+            'modo: "100% Offline / Privado (Local)"\n'
+            'idioma_origen: "en"\n'
+            'idioma_destino: "es"\n'
+            f'fuente_audio: "{audio_source}"\n'
+            f'modelo_ia: "{model_size}"\n'
+            f'latencia: "{latency_mode}"\n'
+            f'archivo_audio: "{wav_name}"\n'
+            f'respaldo_txt: "{txt_name}"\n'
+            "---\n\n"
+            "# Transcripción y Traducción en Tiempo Real\n\n"
+            "| Campo | Valor |\n"
+            "| :--- | :--- |\n"
+            f"| **Inicio de sesión** | `{now.strftime('%Y-%m-%d %H:%M:%S')}` |\n"
+            f"| **Fuente de audio** | {source_label} |\n"
+            f"| **Modelo Whisper** | `{model_size}` |\n"
+            f"| **Audio grabado** | `{wav_name}` |\n"
+            f"| **Respaldo TXT** | `{txt_name}` |\n\n"
+            "## Transcripción\n\n"
+        )
+
+        # 2. Encabezado TXT de respaldo
         sep = "=" * 70
-        header = (
+        txt_header = (
             f"{sep}\n"
-            f"   TRANSCRIPCIÓN Y TRADUCCIÓN LOCAL EN TIEMPO REAL\n"
-            f"   Inicio de sesión: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
-            f"   Modo: 100% Offline / Privado (Local en PC)\n"
+            f"   TRANSCRIPCIÓN Y TRADUCCIÓN LOCAL EN TIEMPO REAL (RESPALDO TXT)\n"
+            f"   Inicio de sesión: {now.strftime('%Y-%m-%d %H:%M:%S')}\n"
+            f"   Fuente: {source_label} | Modelo: {model_size}\n"
+            f"   Markdown: {os.path.basename(self.current_filepath)} | Audio: {wav_name}\n"
             f"{sep}\n\n"
         )
+
         try:
             with open(self.current_filepath, "w", encoding="utf-8") as f:
-                f.write(header)
+                f.write(md_header)
         except Exception as e:
-            print(f"[ERROR] Al inicializar archivo de transcripción: {e}")
+            print(f"[ERROR] Al inicializar archivo Markdown: {e}")
+
+        try:
+            with open(self.current_txt_filepath, "w", encoding="utf-8") as f:
+                f.write(txt_header)
+        except Exception as e:
+            print(f"[ERROR] Al inicializar archivo TXT de respaldo: {e}")
 
     def log_entry(self, speaker: str, text_en: str, text_es: str):
         """
-        Registra una intervención de forma continua y limpia:
-        - Si es la misma persona hablando, anexa el texto sin duplicar marcas de tiempo ni nombres.
-        - Solo inserta un nuevo bloque con encabezado cuando cambia de interlocutor o tras una pausa.
+        Registra una intervención de forma continua en Markdown (.md) y respaldo (.txt):
+        - Si es la misma persona hablando, anexa el texto sin duplicar encabezados.
+        - Solo inserta un nuevo bloque con marca de tiempo cuando cambia de interlocutor o tras pausa.
         """
         if not self.current_filepath:
-            self._init_session_file()
+            self._init_session_files()
 
         now = time.time()
         with self._lock:
-            # Comprobar si continúa el mismo interlocutor (dentro de 7.5s y < 450 caracteres)
-            if (
-                self._last_speaker == speaker and
-                (now - self._last_time < 7.5) and
-                self._current_es_len < 450
-            ):
-                entry = (
+            is_continuation = (
+                self._last_speaker == speaker
+                and (now - self._last_time < 7.5)
+                and self._current_es_len < 450
+            )
+
+            if is_continuation:
+                md_entry = (
+                    f"**ES:** {text_es}\n"
+                    f"> *EN:* {text_en}\n\n"
+                )
+                txt_entry = (
                     f"ES: {text_es}\n"
                     f"EN: {text_en}\n\n"
                 )
                 self._last_time = now
                 self._current_es_len += len(text_es)
             else:
-                timestamp = datetime.now().strftime("%H:%M:%S")
-                entry = (
-                    f"[{timestamp}] [{speaker}]\n"
+                ts = datetime.now().strftime("%H:%M:%S")
+                md_entry = (
+                    f"### `{ts}` — {speaker}\n\n"
+                    f"**ES:** {text_es}\n"
+                    f"> *EN:* {text_en}\n\n"
+                )
+                txt_entry = (
+                    f"[{ts}] [{speaker}]\n"
                     f"ES: {text_es}\n"
                     f"EN: {text_en}\n\n"
                 )
@@ -85,32 +162,134 @@ class TranscriptLogger:
                 self._last_time = now
                 self._current_es_len = len(text_es)
 
+            self._entry_count += 1
+
             try:
                 with open(self.current_filepath, "a", encoding="utf-8") as f:
-                    f.write(entry)
+                    f.write(md_entry)
                     f.flush()
             except Exception as e:
-                print(f"[ERROR] Al escribir en archivo de transcripción: {e}")
+                print(f"[ERROR] Al escribir en archivo Markdown: {e}")
+
+            if self.current_txt_filepath:
+                try:
+                    with open(self.current_txt_filepath, "a", encoding="utf-8") as f:
+                        f.write(txt_entry)
+                        f.flush()
+                except Exception as e:
+                    print(f"[ERROR] Al escribir en archivo TXT de respaldo: {e}")
 
     def get_current_filepath(self) -> Optional[str]:
         return self.current_filepath
 
-    def new_session(self) -> str:
-        """Cierra la sesión anterior e inicia una nueva creando un nuevo archivo .txt con timestamp."""
+    def get_current_txt_filepath(self) -> Optional[str]:
+        return self.current_txt_filepath
+
+    def get_current_wav_filepath(self) -> Optional[str]:
+        return self.current_wav_filepath
+
+    def new_session(self, metadata: Optional[Dict[str, Any]] = None) -> str:
+        """Inicia una nueva sesión creando archivos sincronizados .md, .txt y ruta .wav."""
         with self._lock:
             self._last_speaker = None
             self._last_time = 0.0
             self._current_es_len = 0
-            self._init_session_file()
+            self._init_session_files(metadata=metadata)
             return self.current_filepath
 
-    def open_current_file(self):
-        """Abre el archivo .txt de la sesión actual en el Bloc de Notas de Windows."""
-        if self.current_filepath and os.path.exists(self.current_filepath):
+    def finalize_session(self, duration_sec: Optional[float] = None, audio_saved: bool = True) -> Optional[str]:
+        """Agrega resumen de cierre en .md y pie de cierre en .txt y devuelve la ruta principal (.md)."""
+        with self._lock:
+            if not self.current_filepath or not os.path.exists(self.current_filepath):
+                return None
+
+            end_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            dur_str = _format_duration(duration_sec)
+            wav_name = os.path.basename(self.current_wav_filepath) if (audio_saved and self.current_wav_filepath and os.path.exists(self.current_wav_filepath)) else "Sin audio"
+            txt_name = os.path.basename(self.current_txt_filepath) if self.current_txt_filepath else "N/A"
+
+            md_footer = (
+                "---\n\n"
+                "## Resumen de Sesión\n\n"
+                f"- **Fin de grabación:** `{end_str}`\n"
+                f"- **Duración de audio:** `{dur_str}`\n"
+                f"- **Fragmentos transcritos:** `{self._entry_count}`\n"
+                f"- **Archivo de audio:** `{wav_name}`\n"
+                f"- **Respaldo en texto plano:** `{txt_name}`\n"
+            )
+
             try:
-                os.startfile(self.current_filepath)
+                with open(self.current_filepath, "a", encoding="utf-8") as f:
+                    f.write(md_footer)
+                    f.flush()
             except Exception as e:
-                print(f"[ERROR] Al abrir archivo de transcripción: {e}")
+                print(f"[ERROR] Al finalizar archivo Markdown: {e}")
+
+            if self.current_txt_filepath and os.path.exists(self.current_txt_filepath):
+                sep = "=" * 70
+                txt_footer = (
+                    f"\n{sep}\n"
+                    f"   Fin de grabación: {end_str}\n"
+                    f"   Duración de audio: {dur_str} | Fragmentos: {self._entry_count}\n"
+                    f"   Audio: {wav_name}\n"
+                    f"{sep}\n"
+                )
+                try:
+                    with open(self.current_txt_filepath, "a", encoding="utf-8") as f:
+                        f.write(txt_footer)
+                        f.flush()
+                except Exception as e:
+                    print(f"[ERROR] Al finalizar archivo TXT de respaldo: {e}")
+
+            return self.current_filepath
+
+    def _find_latest_with_ext(self, extensions: tuple) -> Optional[str]:
+        if not os.path.exists(self.base_dir):
+            return None
+        files = [
+            os.path.join(self.base_dir, f)
+            for f in os.listdir(self.base_dir)
+            if f.lower().endswith(extensions)
+        ]
+        if not files:
+            return None
+        return max(files, key=os.path.getmtime)
+
+    def _open_path_or_folder(self, target: Optional[str]):
+        if target and os.path.exists(target):
+            try:
+                os.startfile(target)
+                return
+            except Exception as e:
+                print(f"[ERROR] Al abrir archivo '{target}': {e}")
+        self.open_folder()
+
+    def open_current_file(self):
+        """Abre el archivo Markdown (.md) de la sesión actual (o el más reciente)."""
+        target = (
+            self.current_filepath
+            if (self.current_filepath and os.path.exists(self.current_filepath))
+            else self._find_latest_with_ext((".md", ".txt"))
+        )
+        self._open_path_or_folder(target)
+
+    def open_current_txt_backup(self):
+        """Abre el archivo de respaldo .txt de la sesión actual (o el más reciente)."""
+        target = (
+            self.current_txt_filepath
+            if (self.current_txt_filepath and os.path.exists(self.current_txt_filepath))
+            else self._find_latest_with_ext((".txt",))
+        )
+        self._open_path_or_folder(target)
+
+    def open_current_audio(self):
+        """Reproduce el archivo de audio .wav de la sesión actual (o el más reciente)."""
+        target = (
+            self.current_wav_filepath
+            if (self.current_wav_filepath and os.path.exists(self.current_wav_filepath))
+            else self._find_latest_with_ext((".wav",))
+        )
+        self._open_path_or_folder(target)
 
     def open_folder(self):
         """Abre la carpeta de transcripciones en el Explorador de Windows."""

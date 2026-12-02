@@ -5,12 +5,48 @@ para inferencia ultrarrápida sin cargar librerías pesadas en arranque.
 """
 
 import os
+import re
 import json
 import threading
 from pathlib import Path
 from typing import Optional, Callable, List
 import ctranslate2
 import sentencepiece as spm
+
+
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9\"'“‘(])")
+
+
+def split_sentences_en(text: str) -> List[str]:
+    """
+    Divide un texto en inglés en oraciones individuales para evitar que CTranslate2/Argos
+    emita <eos> tras el primer punto y descarte el resto del párrafo.
+    """
+    clean = " ".join((text or "").split()).strip()
+    if not clean:
+        return []
+    # Proteger abreviaturas comunes para no cortarlas
+    protected = (
+        clean.replace("e.g.", "e_g_")
+        .replace("i.e.", "i_e_")
+        .replace("Dr.", "Dr_")
+        .replace("Mr.", "Mr_")
+        .replace("Mrs.", "Mrs_")
+        .replace("Ms.", "Ms_")
+        .replace("vs.", "vs_")
+    )
+    parts = [p.strip() for p in _SENTENCE_SPLIT_RE.split(protected) if p.strip()]
+    restored = [
+        p.replace("e_g_", "e.g.")
+        .replace("i_e_", "i.e.")
+        .replace("Dr_", "Dr.")
+        .replace("Mr_", "Mr.")
+        .replace("Mrs_", "Mrs.")
+        .replace("Ms_", "Ms.")
+        .replace("vs_", "vs.")
+        for p in parts
+    ]
+    return restored if restored else [clean]
 
 
 class _FastSentencePieceTokenizer:
@@ -151,10 +187,10 @@ class LocalTranslator:
                 if callback:
                     callback(False, err)
 
-    def translate_en_to_es(self, text: str) -> str:
+    def translate_en_to_es(self, text: str, beam_size: int = 3) -> str:
         """
-        Traduce una frase de inglés a español de manera inmediata usando CTranslate2.
-        Retorna el texto traducido en español.
+        Traduce un texto de inglés a español dividiendo por oraciones en lote (batch)
+        para preservar el 100% de las frases sin truncar el segundo segmento.
         """
         if not text or not text.strip():
             return ""
@@ -167,10 +203,17 @@ class LocalTranslator:
                 return clean_text
 
         try:
-            tokens = self._en_es_tokenizer.encode(clean_text)
-            result = self._en_es_translator.translate_batch([tokens], beam_size=2)
-            hyp = result[0].hypotheses[0]
-            translated = self._en_es_tokenizer.decode(hyp)
-            return translated.strip()
+            sentences = split_sentences_en(clean_text)
+            if not sentences:
+                return ""
+            batch_tokens = [self._en_es_tokenizer.encode(s) for s in sentences]
+            results = self._en_es_translator.translate_batch(batch_tokens, beam_size=beam_size)
+            translated_parts = []
+            for res in results:
+                hyp = res.hypotheses[0]
+                part = self._en_es_tokenizer.decode(hyp).strip()
+                if part:
+                    translated_parts.append(part)
+            return " ".join(translated_parts).strip()
         except Exception:
             return clean_text

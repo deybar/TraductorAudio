@@ -9,13 +9,34 @@ __pycache__/
 *.py[cod]
 *$py.class
 
-# Logs
+# Logs y rotación
 *.log
+*.log.*
 traductor_audio.log
 
-# Transcripciones y audios generados en sesiones locales
+# Audios, respaldos y temporales
+*.wav
+*.mp3
+*.m4a
+*.ogg
+*.flac
+*.bak
+*.tmp
+
+# Datos sensibles de sesiones locales
+reuniones/
+grabaciones/
 transcripciones/*
 !transcripciones/.gitkeep
+traducciones/
+
+# Configuración personal y secretos locales
+config.json
+.env
+.env.*
+!.env.example
+*.pem
+*.key
 
 # IDEs
 .vscode/

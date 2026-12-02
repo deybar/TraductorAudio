@@ -1,0 +1,19 @@
+{
+    "theme": "dark_carbon",
+    "opacity": 92,
+    "font_size": 16,
+    "model_size": "base.en",
+    "latency_mode": "sentence_complete",
+    "custom_glossary": "",
+    "audio_source": "loopback",
+    "audio_device_index": null,
+    "display_mode": "bilingual",
+    "save_transcripts": true,
+    "transcripts_dir": "transcripciones",
+    "window_pos_x": 240,
+    "window_pos_y": 520,
+    "window_width": 820,
+    "window_height": 160,
+    "is_pinned": true,
+    "tools_expanded": false
+}

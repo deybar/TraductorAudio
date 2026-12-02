@@ -103,15 +103,16 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "opacity": 92,
     "font_size": 16,
     "model_size": "base.en",
-    "latency_mode": "ultra_fast",  # "ultra_fast" (~1s), "balanced" (~2s), "extended" (~4s)
+    "latency_mode": "sentence_complete",  # "sentence_complete", "ultra_fast", "balanced", "extended"
+    "custom_glossary": "",
     "audio_source": "loopback",  # "loopback" o "microphone"
     "audio_device_index": None,
     "display_mode": "bilingual",  # "bilingual", "spanish_only", "english_only"
     "save_transcripts": True,
     "transcripts_dir": "transcripciones",
-    "window_pos_x": 200,
-    "window_pos_y": 780,
-    "window_width": 880,
+    "window_pos_x": 240,
+    "window_pos_y": 520,
+    "window_width": 820,
     "window_height": 160,
     "is_pinned": True,
     "tools_expanded": False

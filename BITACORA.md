@@ -22,7 +22,7 @@ El proyecto captura el audio reproducido por el ordenador en Windows (reuniones 
 
 | ID | Área | Descripción de la Oportunidad / Deuda | Prioridad |
 |---|---|---|---|
-| **DT-TA01** | **Ecosistema Tri-Formato** | Actualmente guarda solo en `.txt`. Debe incorporar el estándar sincronizado `.wav` (audio raw) + `.md` (minuta bilingüe) + `.json` (timeline para frontend). | **Alta** |
+| **DT-TA01** | **Ecosistema Tri-Formato** | Incorporado formato principal Markdown (`.md`) con Frontmatter YAML, grabación streaming `.wav` (16 kHz mono) y respaldo `.txt` sincronizado. Pendiente solo `.json` timeline para frontend. | **Parcialmente Resuelto (v1.3.0)** |
 | **DT-TA02** | **Modo Cápsula Zen** | En momentos donde solo se desea registrar la sesión sin ver subtítulos en pantalla, implementar un modo colapsable mínimo similar al Asistente de Reunión. | **Media** |
 | **DT-TA03** | **Captura Dual de Micrófono** | Extender opcionalmente la captura al micrófono del usuario (modo bidireccional) como lo hace `10_Asistente-de-reunion`. | **Media** |
 | **DT-TA04** | **Aceleración GPU Opcional** | Permitir conmutación a CUDA/DirectML si el usuario dispone de GPU NVIDIA dedicada para modelos más grandes (`small.en` o `base.en`). | **Baja** |
@@ -44,9 +44,9 @@ flowchart LR
 - [x] Bitácora técnica y registro de arquitectura macro.
 - [x] Verificación de pruebas automatizadas del pipeline de audio y traducción.
 
-### 🔹 Fase 2: Protocolo Tri-Formato Sincronizado
-- [ ] Integración del módulo de grabación continua `AudioRecorder` a `.wav` (16 kHz mono).
-- [ ] Generación simultánea de transcripción en **Markdown (`.md`)** bilingüe con Frontmatter YAML y tablas de vocabulario.
+### 🔹 Fase 2: Protocolo Tri-Formato Sincronizado (En Progreso - v1.3.0)
+- [x] Integración del módulo de grabación continua `AudioStreamRecorder` a `.wav` (16 kHz mono PCM).
+- [x] Generación simultánea de transcripción en **Markdown (`.md`)** bilingüe con Frontmatter YAML, tabla de sesión, resumen de cierre y respaldo `.txt`.
 - [ ] Generación de **Timeline JSON (`.json`)** con timestamps relativos al audio `{start_sec, end_sec, en_text, es_text, speaker}` para el frontend interactivo.
 
 ### 🔹 Fase 3: Modo Zen y Atajos de Teclado
@@ -62,6 +62,22 @@ flowchart LR
 ## 📝 4. Registro Histórico de Cambios (Changelog)
 
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.0.0/) y versionado semántico.
+
+### [1.3.0] - 2026-12-02
+#### Añadido
+- **Botón de Grabación de 3 Estados (`subtitle_window.py`, `main.py`):** Botón principal siempre visible en la barra superior con transición visual clara: rojo (`Iniciar grabación`) → verde (`Grabando`) → amarillo con icono de reloj de arena (`Deteniendo...`) → rojo al confirmar guardado, acompañado de popover flotante no bloqueante (`StopConfirmPopup`) junto al botón. Se retiró el botón redundante `➕ Sesión`.
+- **Iconos Vectoriales Minimalistas en Trazos (`icons.py`):** Generador 2× DPI estilo Lucide/Feather adaptado automáticamente al tema activo (oscuro/claro). Botón de barra de herramientas cambiado a 4 cuadritos agrupados (`grid`) / doble chevron fino (`>>`) y botón de ajustes cambiado a engranaje (`settings`).
+- **Control de Silencio de Micrófono (`SystemMicController` en `audio_capture.py`):** Botón `mic`/`mic_off` en la barra y bandeja que silencia tanto el micrófono predeterminado de Windows (vía Core Audio COM `IAudioEndpointVolume`) como la captura interna.
+- **Almacenamiento Sincronizado `.md` + `.wav` + `.txt` (`audio_recorder.py`, `transcript_logger.py`):** Cada grabación genera Markdown principal con Frontmatter YAML y resumen de sesión, audio PCM 16 kHz mono en streaming directo a disco y respaldo `.txt` sincronizado.
+- **Traducción en Tiempo Pseudo-Real de 2 Etapas (`transcriber_engine.py`):** Nuevo modo por defecto `sentence_complete` con detector ligero de cierre de frase en inglés (`is_sentence_complete()`), borrador provisional en vivo en pantalla (`⋯ completando frase...`) y consolidación final desde el audio acumulado sin cortes prematuros.
+- **Glosario Técnico Personalizado y Refinamiento desde `.wav`:** Edición de términos técnicos desde el menú de configuración (inyectados al prompt de Whisper) y opción de re-transcripción/re-traducción de alta precisión (`beam_size=5` + VAD) generando `*_refinado.md`.
+- **Soporte Multi-Pantalla y Escritorios Virtuales (`window_utils.py`):** Rescate automático `ensure_on_screen()` ante cambios/desconexión de monitores (soportando coordenadas negativas) y compatibilidad nativa con escritorios virtuales de Windows (`Qt.WindowType.Tool`).
+
+#### Corregido
+- **Truncamiento de Oraciones en Traductor (`translator_engine.py`):** Añadido `split_sentences_en()` para dividir bloques multi-oración antes de `translate_batch(..., beam_size=3)`, eliminando la pérdida de segundas/terceras oraciones.
+- **Bloqueo al Detener Grabación:** Eliminado el diálogo modal `QMessageBox` sobre ventana `Tool` (reemplazado por `StopConfirmPopup` no bloqueante) y cierre de captura 100% asíncrono/no bloqueante en `audio_capture.py`.
+- **Caída de Captura WASAPI/Bluetooth tras Sesiones Largas:** Callback de audio blindado con `put_nowait`, `silent_stream` adaptado a canales reales (corrige perfil Bluetooth Hands-Free mono) y watchdog con reconexión automática si el stream queda sin callbacks > 4.5 s.
+- **Saturación de CPU en Monólogos Largos:** Tope de retención de cláusula y `max_speech` ajustados a `8.5 s` con salto de borradores > `7.0 s`.
 
 ### [1.2.0] - 2026-11-20
 #### Diagnóstico de Sesiones Reales (19–20 Nov)
