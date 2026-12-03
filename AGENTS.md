@@ -6,6 +6,7 @@ Este repositorio forma parte del macro-proyecto **Suite IA Local** ([Portal](htt
 
 ## 1. Control de Cambios (GitFlow Obligatorio)
 - **NUNCA hacer push directo ni commit directo en `main`.** `main` está protegida y solo recibe cambios mediante **Pull Request**.
+- **APROBACIÓN OBLIGATORIA PARA `main`:** Ningún agente IA puede ejecutar `gh pr merge` hacia `main` de forma automática. Todo cambio destinado a `main` debe quedar en un **Pull Request abierto** con CI en verde, solicitando revisión a `@deybar` (`CODEOWNERS`), notificar al usuario con el enlace del PR y **esperar su aprobación explícita** antes de fusionar.
 - **Rama base de trabajo:** partir siempre desde `develop` actualizada (`git checkout develop && git pull origin develop`).
 - **Ramas temporales por cambio:**
   - `feature/<nombre-corto>` para nuevas funcionalidades.
