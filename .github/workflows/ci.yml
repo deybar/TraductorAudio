@@ -1,0 +1,88 @@
+name: CI — Calidad, Sintaxis y Seguridad
+
+on:
+  pull_request:
+    branches: [main, develop]
+  push:
+    branches: [main, develop]
+
+jobs:
+  syntax-and-security:
+    name: Compilación Python, JSON y Guardia de Privacidad
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Compilar todos los módulos Python (py_compile)
+        run: |
+          python - <<'EOF'
+          import py_compile, subprocess, sys
+          files = [f for f in subprocess.check_output(["git", "ls-files", "*.py"], text=True).splitlines() if f.strip()]
+          print(f"Compilando {len(files)} archivos Python...")
+          for f in files:
+              py_compile.compile(f, doraise=True)
+          print("OK: Todos los archivos Python compilaron sin errores.")
+          EOF
+
+      - name: Validar archivos JSON de configuración
+        run: |
+          python - <<'EOF'
+          import json, subprocess
+          files = [f for f in subprocess.check_output(["git", "ls-files", "*.json"], text=True).splitlines() if f.strip()]
+          for f in files:
+              with open(f, "r", encoding="utf-8") as fh:
+                  json.load(fh)
+              print(f"JSON OK: {f}")
+          EOF
+
+      - name: Guardia de privacidad (bloquear config.json, logs, audios y transcripciones reales)
+        run: |
+          python - <<'EOF'
+          import subprocess, sys
+          tracked = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+          bad = []
+          for f in tracked:
+              name = f.split("/")[-1]
+              if name in ("config.json", ".env") or f.endswith((".log", ".wav", ".mp3")):
+                  bad.append(f)
+              elif f.startswith(("transcripciones/", "reuniones/")) and name != ".gitkeep":
+                  bad.append(f)
+          if bad:
+              print("ERROR: Archivos personales o sensibles detectados en Git:", bad)
+              sys.exit(1)
+          print(f"OK: {len(tracked)} archivos rastreados, 0 fugas de privacidad.")
+          EOF
+
+      - name: Ejecutar security_precommit_check.py (si existe)
+        run: |
+          if [ -f "scripts/security_precommit_check.py" ]; then
+            python scripts/security_precommit_check.py
+          else
+            echo "No aplica en este repositorio."
+          fi
+
+  pr-title:
+    name: Validar Conventional Commit en título del PR
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validar prefijo de título
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          python3 - <<'EOF'
+          import os, re, sys
+          title = os.environ.get("PR_TITLE", "").strip()
+          pattern = r"^(feat|fix|docs|refactor|perf|test|chore|ci|release|hotfix)(\([a-zA-Z0-9._-]+\))?!?:\s+.+"
+          if not re.match(pattern, title):
+              print(f"ERROR: El título del PR no cumple Conventional Commits: '{title}'")
+              print("Ejemplo válido: feat(audio): agregar watchdog WASAPI")
+              sys.exit(1)
+          print(f"OK: Título válido -> {title}")
+          EOF
