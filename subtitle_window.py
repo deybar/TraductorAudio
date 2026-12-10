@@ -8,17 +8,20 @@ indicador de estado luminoso minimalista (sin textos que estorben) y soporte par
 import sys
 import os
 import time
+import math
 from typing import Dict, Any, Optional, List
-from PyQt6.QtCore import Qt, QPoint, pyqtSignal, QRect, QSize, QTimer
+from PyQt6.QtCore import Qt, QPoint, QPointF, pyqtSignal, QRect, QSize, QTimer
 from PyQt6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QTextBrowser,
     QPushButton, QGraphicsDropShadowEffect, QFrame, QSlider,
-    QMenu, QSizeGrip, QSizePolicy, QInputDialog
+    QMenu, QSizeGrip, QSizePolicy
 )
-from PyQt6.QtGui import QColor, QFont, QCursor, QAction, QIcon, QTextCursor
+from PyQt6.QtGui import QColor, QFont, QCursor, QAction, QIcon, QTextCursor, QPainter, QShortcut, QKeySequence
 
 from theme_config import THEMES, get_theme_data, save_config
 from icons import make_stroke_icon
+from glossary_manager import GlossaryManager
+from glossary_dialog import GlossaryDialog
 from window_utils import (
     DesktopFollowController,
     ensure_widget_on_screen,
@@ -46,6 +49,115 @@ class SubtitleTurn:
         if text_en or text_es:
             self.pairs.append((text_en, text_es))
         self.last_update_time = time.time()
+
+
+class SpeakerPulseDotWidget(QWidget):
+    """Punto verde reactivo para vista miniatura que parpadea al ritmo del audio."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(16, 16)
+        self.level = 0.0
+        self.mode = "idle"  # "idle", "recording", "paused", "stopping"
+        self._phase = 0.0
+
+        self._anim = QTimer(self)
+        self._anim.timeout.connect(self._tick)
+        self._anim.start(55)
+
+    def set_level(self, lvl: float):
+        self.level = 0.0 if lvl <= 0.0 else max(self.level, min(1.0, float(lvl)))
+        self.update()
+
+    def set_mode(self, mode: str):
+        self.mode = mode
+        if mode != "recording":
+            self.level = 0.0
+        self.update()
+
+    def _tick(self):
+        changed = False
+        if self.level > 0.04:
+            self.level *= 0.80
+            changed = True
+        elif self.level != 0.0:
+            self.level = 0.0
+            changed = True
+        if self.mode == "recording":
+            self._phase = (self._phase + 0.22) % 6.283185
+            changed = True
+        if changed:
+            self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        cx, cy = self.width() / 2.0, self.height() / 2.0
+        painter.setPen(Qt.PenStyle.NoPen)
+        if self.mode == "recording":
+            idle_pulse = 0.5 + 0.5 * math.sin(self._phase)
+            intensity = max(self.level, 0.25 * idle_pulse)
+            painter.setBrush(QColor(16, 185, 129, int(45 + 115 * intensity)))
+            painter.drawEllipse(QPointF(cx, cy), 4.5 + 2.8 * intensity, 4.5 + 2.8 * intensity)
+            painter.setBrush(QColor(52, 211, 153, int(175 + 80 * max(self.level, 0.45 * idle_pulse))))
+            painter.drawEllipse(QPointF(cx, cy), 3.4 + 1.1 * min(1.0, self.level * 1.2), 3.4 + 1.1 * min(1.0, self.level * 1.2))
+        elif self.mode == "paused":
+            painter.setBrush(QColor(245, 158, 11, 220))
+            painter.drawEllipse(QPointF(cx, cy), 3.8, 3.8)
+        elif self.mode == "stopping":
+            painter.setBrush(QColor(245, 158, 11, 230))
+            painter.drawEllipse(QPointF(cx, cy), 3.8, 3.8)
+        else:
+            painter.setBrush(QColor(239, 68, 68, 200))
+            painter.drawEllipse(QPointF(cx, cy), 3.5, 3.5)
+        painter.end()
+
+
+class MiniCapsuleBar(QFrame):
+    """Vista miniatura compacta (punto verde + tiempo sin reloj). Clic para ampliar; arrastrar para mover."""
+
+    def __init__(self, parent_window):
+        super().__init__(parent_window)
+        self.window = parent_window
+        self._press_global: Optional[QPoint] = None
+        self._has_dragged = False
+        self.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.setToolTip("Clic para ampliar subtítulos • Arrastrar para mover • Clic derecho para opciones")
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._press_global = event.globalPosition().toPoint()
+            self._has_dragged = False
+            self.window.start_drag(self._press_global)
+            event.accept()
+        elif event.button() == Qt.MouseButton.RightButton:
+            self.window._show_mini_context_menu(event.globalPosition().toPoint())
+            event.accept()
+        else:
+            super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if (event.buttons() & Qt.MouseButton.LeftButton) and self._press_global is not None:
+            cur = event.globalPosition().toPoint()
+            if (cur - self._press_global).manhattanLength() > 4:
+                self._has_dragged = True
+            if self._has_dragged:
+                self.window.do_drag(cur)
+            event.accept()
+        else:
+            super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.window.end_drag()
+            was_drag = self._has_dragged
+            self._press_global = None
+            self._has_dragged = False
+            if not was_drag:
+                self.window.set_mini_mode(False)
+            event.accept()
+        else:
+            super().mouseReleaseEvent(event)
 
 class DraggableHeader(QFrame):
     """Barra superior que permite arrastrar la ventana de subtítulos con el ratón."""
@@ -237,10 +349,17 @@ class SubtitleWindow(QWidget):
     model_changed = pyqtSignal(str)
     glossary_changed = pyqtSignal(str)
     refine_wav_requested = pyqtSignal()
+    incognito_requested = pyqtSignal()
+    timer_ticked = pyqtSignal(int)
 
-    def __init__(self, config: Dict[str, Any]):
+    MINI_HEIGHT = 36
+
+    def __init__(self, config: Dict[str, Any], glossary_manager: Optional[GlossaryManager] = None):
         super().__init__()
         self.config = config
+        self.glossary_manager = glossary_manager if glossary_manager is not None else GlossaryManager(
+            self.config.get("glossary_library_path") or None
+        )
         self.theme_data = get_theme_data(self.config.get("theme", "dark_carbon"))
 
         self._is_dragging = False
@@ -249,10 +368,19 @@ class SubtitleWindow(QWidget):
         self.is_stopping = False
         self.is_paused = False
         self.is_mic_muted = False
+        self.is_mini_mode = False
+        self.elapsed_seconds = 0
+        self._expanded_size = (
+            max(360, int(self.config.get("window_width", 820))),
+            max(110, int(self.config.get("window_height", 160))),
+        )
         self.current_source = self.config.get("audio_source", "loopback")
         self.display_mode = self.config.get("display_mode", "bilingual")
         self.font_size = self.config.get("font_size", 16)
         self.tools_expanded = self.config.get("tools_expanded", False)
+
+        self.timer_session = QTimer(self)
+        self.timer_session.timeout.connect(self._on_tick_timer)
 
         # Historial de turnos continuos para lectura fluida sin filas duplicadas
         self.turns: List[SubtitleTurn] = []
@@ -260,6 +388,8 @@ class SubtitleWindow(QWidget):
         self._active_draft: Optional[tuple] = None  # (speaker, text_en, text_es) provisional en vivo
 
         self._init_ui()
+        self.sc_incognito = QShortcut(QKeySequence("Ctrl+Shift+H"), self)
+        self.sc_incognito.activated.connect(self._on_incognito_clicked)
 
         # Restaurar posición y tamaño guardados ANTES de aplicar tema
         x = self.config.get("window_pos_x", 240)
@@ -314,11 +444,15 @@ class SubtitleWindow(QWidget):
         header_layout.setContentsMargins(0, 0, 0, 0)
         header_layout.setSpacing(6)
 
-        # Tirador de arrastre
-        self.drag_icon = QLabel("⠿", self.header)
-        self.drag_icon.setToolTip("Arrastra desde aquí para mover los subtítulos")
-        self.drag_icon.setStyleSheet("font-size: 13px; font-weight: bold; color: #71717a;")
-        header_layout.addWidget(self.drag_icon)
+        # Botón de encoger a vista miniatura (reemplaza la matriz de 6 puntos)
+        self.btn_mini_toggle = QPushButton("", self.header)
+        self.btn_mini_toggle.setObjectName("btn_mini_toggle")
+        self.btn_mini_toggle.setFixedSize(22, 22)
+        self.btn_mini_toggle.setIconSize(QSize(13, 13))
+        self.btn_mini_toggle.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_mini_toggle.setToolTip("Encoger a vista miniatura (solo punto verde y tiempo)")
+        self.btn_mini_toggle.clicked.connect(lambda: self.set_mini_mode(True))
+        header_layout.addWidget(self.btn_mini_toggle)
 
         # Indicador de estado y actividad (Solo punto luminoso, sin títulos que ocupen espacio)
         self.status_dot = QLabel("●", self.header)
@@ -457,6 +591,16 @@ class SubtitleWindow(QWidget):
         self.btn_toggle_tools.clicked.connect(self.toggle_tools)
         header_layout.addWidget(self.btn_toggle_tools)
 
+        # Botón Modo Incógnito
+        self.btn_incognito = QPushButton("", self.header)
+        self.btn_incognito.setObjectName("btn_incognito")
+        self.btn_incognito.setToolTip("Modo incógnito: ocultar barra sin indicadores visibles (Ctrl+Shift+H)")
+        self.btn_incognito.setFixedSize(24, 22)
+        self.btn_incognito.setIconSize(QSize(14, 14))
+        self.btn_incognito.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_incognito.clicked.connect(self._on_incognito_clicked)
+        header_layout.addWidget(self.btn_incognito)
+
         # Botón Cerrar discreto
         self.btn_close = QPushButton("", self.header)
         self.btn_close.setToolTip("Cerrar traductor de audio")
@@ -471,6 +615,23 @@ class SubtitleWindow(QWidget):
         self._update_toggle_button_visual()
 
         self.card_layout.addWidget(self.header)
+
+        # --- VISTA MINIATURA ULTRA-COMPACTA (Punto verde reactivo + tiempo sin reloj) ---
+        self.mini_bar = MiniCapsuleBar(self)
+        self.mini_bar.setObjectName("mini_bar")
+        mini_layout = QHBoxLayout(self.mini_bar)
+        mini_layout.setContentsMargins(4, 0, 6, 0)
+        mini_layout.setSpacing(6)
+
+        self.mini_pulse_dot = SpeakerPulseDotWidget(self.mini_bar)
+        mini_layout.addWidget(self.mini_pulse_dot)
+
+        self.mini_timer_lbl = QLabel("00:00", self.mini_bar)
+        self.mini_timer_lbl.setStyleSheet("color: #f4f4f5; font-size: 11px; font-weight: 700; font-family: monospace;")
+        mini_layout.addWidget(self.mini_timer_lbl)
+
+        self.mini_bar.hide()
+        self.card_layout.addWidget(self.mini_bar)
 
         # Popover flotante de confirmación junto al botón de grabación
         self.stop_confirm_popup = StopConfirmPopup(self)
@@ -487,15 +648,15 @@ class SubtitleWindow(QWidget):
         self.card_layout.addWidget(self.subtitles_view)
 
         # Barra inferior con tirador de tamaño
-        bottom_frame = QFrame(self.card)
-        bottom_layout = QHBoxLayout(bottom_frame)
+        self.bottom_frame = QFrame(self.card)
+        bottom_layout = QHBoxLayout(self.bottom_frame)
         bottom_layout.setContentsMargins(0, 0, 0, 0)
         bottom_layout.addStretch()
         
-        self.size_grip = QSizeGrip(bottom_frame)
+        self.size_grip = QSizeGrip(self.bottom_frame)
         self.size_grip.setToolTip("Arrastra desde la esquina para cambiar el tamaño")
         bottom_layout.addWidget(self.size_grip)
-        self.card_layout.addWidget(bottom_frame)
+        self.card_layout.addWidget(self.bottom_frame)
 
         main_layout.addWidget(self.card)
 
@@ -510,12 +671,15 @@ class SubtitleWindow(QWidget):
     def _refresh_static_icons(self):
         """Renderiza los iconos minimalistas de trazos adaptados al color del tema activo."""
         fg = self.theme_data["text_primary"]
+        muted = self.theme_data.get("text_secondary", "#a1a1aa")
+        self.btn_mini_toggle.setIcon(make_stroke_icon("collapse_left", muted, 13))
         self.btn_pause.setIcon(make_stroke_icon("play" if self.is_paused else "pause", fg, 13))
         self.btn_source.setIcon(make_stroke_icon("mic" if self.current_source == "microphone" else "speaker", fg, 13))
         self.btn_txt.setIcon(make_stroke_icon("file_txt", fg, 13))
         self.btn_clear.setIcon(make_stroke_icon("trash", fg, 13))
         self.btn_settings.setIcon(make_stroke_icon("settings", fg, 14))
         self.btn_min.setIcon(make_stroke_icon("minimize", fg, 13))
+        self.btn_incognito.setIcon(make_stroke_icon("incognito", fg, 14))
         self.btn_close.setIcon(make_stroke_icon("close", fg, 13))
 
     def _update_toggle_button_visual(self):
@@ -681,6 +845,9 @@ class SubtitleWindow(QWidget):
         """
         self.card.setStyleSheet(card_style)
         self.stop_confirm_popup.apply_theme(t)
+        self.mini_timer_lbl.setStyleSheet(
+            f"color: {t['text_primary']}; font-size: 11px; font-weight: 700; font-family: monospace;"
+        )
         self._refresh_static_icons()
         self._update_toggle_button_visual()
         self._update_record_button_visual()
@@ -697,22 +864,97 @@ class SubtitleWindow(QWidget):
         """Hace parpadear el punto luminoso cuando hay audio presente sin agregar texto."""
         if self.is_stopping:
             self.status_dot.setStyleSheet("color: #f59e0b; font-size: 14px;")
+            self.mini_pulse_dot.set_mode("stopping")
             return
 
         if not self.is_recording:
             self.status_dot.setStyleSheet("color: #ef4444; font-size: 14px;")
+            self.mini_pulse_dot.set_mode("idle")
             return
 
         if self.is_paused:
             self.status_dot.setStyleSheet("color: #f59e0b; font-size: 14px;")
+            self.mini_pulse_dot.set_mode("paused")
             return
 
+        self.mini_pulse_dot.set_mode("recording")
+        self.mini_pulse_dot.set_level(level)
         if level > 0.05:
             # Verde vibrante cuando se detecta voz/audio
             self.status_dot.setStyleSheet("color: #22c55e; font-size: 14px; font-weight: bold;")
         else:
             # Verde normal en reposo
             self.status_dot.setStyleSheet("color: #10b981; font-size: 14px;")
+
+    def _on_tick_timer(self):
+        if self.is_recording and not self.is_paused and not self.is_stopping:
+            self.elapsed_seconds += 1
+            m, s = divmod(self.elapsed_seconds, 60)
+            h, m = divmod(m, 60)
+            time_str = f"{h:02d}:{m:02d}:{s:02d}" if h > 0 else f"{m:02d}:{s:02d}"
+            self.mini_timer_lbl.setText(time_str)
+            if self.is_mini_mode:
+                self._update_mini_geometry()
+            self.timer_ticked.emit(self.elapsed_seconds)
+
+    def _reset_timer(self):
+        self.elapsed_seconds = 0
+        self.mini_timer_lbl.setText("00:00")
+        if self.is_mini_mode:
+            self._update_mini_geometry()
+
+    def _update_mini_geometry(self):
+        if not self.is_mini_mode:
+            return
+        mini_w = 108 if self.elapsed_seconds >= 3600 else 90
+        self.setMinimumSize(mini_w, self.MINI_HEIGHT)
+        self.setMaximumSize(mini_w, self.MINI_HEIGHT)
+        self.resize(mini_w, self.MINI_HEIGHT)
+
+    def set_mini_mode(self, mini: bool):
+        target = bool(mini)
+        if target == self.is_mini_mode:
+            return
+        self.is_mini_mode = target
+        if target:
+            self._expanded_size = (max(360, self.width()), max(110, self.height()))
+            self.stop_confirm_popup.hide()
+            self.header.hide()
+            self.subtitles_view.hide()
+            self.bottom_frame.hide()
+            self.mini_bar.show()
+            self.card_layout.setContentsMargins(6, 4, 6, 4)
+            self._update_mini_geometry()
+        else:
+            self.mini_bar.hide()
+            self.header.show()
+            self.subtitles_view.show()
+            self.bottom_frame.show()
+            self.card_layout.setContentsMargins(10, 6, 10, 8)
+            self.setMinimumSize(360, 110)
+            self.setMaximumSize(16777215, 16777215)
+            self.resize(*self._expanded_size)
+        self.ensure_on_screen()
+
+    def _on_incognito_clicked(self):
+        self.stop_confirm_popup.hide()
+        self.incognito_requested.emit()
+
+    def _show_mini_context_menu(self, global_pos: QPoint):
+        menu = QMenu(self)
+        act_expand = menu.addAction("⤢ Ampliar subtítulos")
+        act_expand.triggered.connect(lambda: self.set_mini_mode(False))
+        act_incog = menu.addAction("🕶️ Modo incógnito (ocultar)")
+        act_incog.triggered.connect(self._on_incognito_clicked)
+        menu.addSeparator()
+        act_mic = menu.addAction("🎙️ Reactivar Micrófono" if self.is_mic_muted else "🔇 Silenciar Micrófono")
+        act_mic.triggered.connect(self._on_mic_mute_clicked)
+        if self.is_recording and not self.is_stopping:
+            act_pause = menu.addAction("▶️ Reanudar" if self.is_paused else "⏸️ Pausar")
+            act_pause.triggered.connect(self._on_pause_clicked)
+            act_stop = menu.addAction("⏹️ Detener grabación")
+            act_stop.triggered.connect(self._confirm_stop_recording)
+        menu.exec(global_pos)
 
     def set_status_message(self, msg: str):
         """Actualiza el tooltip del punto de estado."""
@@ -898,6 +1140,9 @@ class SubtitleWindow(QWidget):
             self.btn_pause.setIcon(make_stroke_icon("pause", self.theme_data["text_primary"], 13))
             self.btn_pause.setToolTip("Pausar traducción")
             self.status_dot.setStyleSheet("color: #10b981; font-size: 14px;")
+            self.mini_pulse_dot.set_mode("recording")
+            self._reset_timer()
+            self.timer_session.start(1000)
             self._update_record_button_visual()
             self._update_status_tooltip()
 
@@ -918,6 +1163,8 @@ class SubtitleWindow(QWidget):
         if not self.is_recording or self.is_stopping:
             return
         self.is_stopping = True
+        self.timer_session.stop()
+        self.mini_pulse_dot.set_mode("stopping")
         self.status_dot.setStyleSheet("color: #f59e0b; font-size: 14px;")
         self._update_record_button_visual()
         self._update_status_tooltip()
@@ -929,6 +1176,8 @@ class SubtitleWindow(QWidget):
         self.is_stopping = False
         self.is_recording = False
         self.is_paused = False
+        self.timer_session.stop()
+        self.mini_pulse_dot.set_mode("idle")
         self.btn_pause.setIcon(make_stroke_icon("pause", self.theme_data["text_primary"], 13))
         self.btn_pause.setToolTip("Pausar traducción")
         self.status_dot.setStyleSheet("color: #ef4444; font-size: 14px;")
@@ -953,10 +1202,15 @@ class SubtitleWindow(QWidget):
             self.btn_pause.setIcon(make_stroke_icon("play", fg, 13))
             self.btn_pause.setToolTip("Reanudar traducción")
             self.status_dot.setStyleSheet("color: #f59e0b; font-size: 14px;")
+            self.mini_pulse_dot.set_mode("paused")
+            self.timer_session.stop()
         else:
             self.btn_pause.setIcon(make_stroke_icon("pause", fg, 13))
             self.btn_pause.setToolTip("Pausar traducción")
             self.status_dot.setStyleSheet("color: #10b981; font-size: 14px;")
+            self.mini_pulse_dot.set_mode("recording")
+            if not self.timer_session.isActive():
+                self.timer_session.start(1000)
 
         self._update_status_tooltip()
         self.toggle_pause_requested.emit()
@@ -1049,9 +1303,15 @@ class SubtitleWindow(QWidget):
             act = latency_menu.addAction(f"{prefix}{label}")
             act.triggered.connect(lambda checked, k=key: self._set_latency_mode(k))
 
-        # Glosario técnico personalizado (inyectado al prompt de Whisper)
-        act_glossary = menu.addAction("📖 Glosario Técnico (Términos / Nombres)...")
+        # Biblioteca de Glosario Técnico (externa, exportable/importable)
+        act_glossary = menu.addAction("📖 Biblioteca de Glosario (Agregar / Importar / Exportar)...")
         act_glossary.triggered.connect(self._open_glossary_dialog)
+
+        act_mini = menu.addAction("🔹 Encoger a Vista Miniatura")
+        act_mini.triggered.connect(lambda: self.set_mini_mode(True))
+
+        act_incog = menu.addAction("🕶️ Modo Incógnito (Ocultar barra)")
+        act_incog.triggered.connect(self._on_incognito_clicked)
 
         # Refinar última grabación desde .wav (beam=5 + contexto completo)
         act_refine = menu.addAction("🔬 Refinar última grabación desde audio (.wav)")
@@ -1103,22 +1363,14 @@ class SubtitleWindow(QWidget):
         self.model_changed.emit(model_key)
 
     def _open_glossary_dialog(self):
-        current = self.config.get("custom_glossary", "")
-        prompt = (
-            "Ingresa términos técnicos, acrónimos o nombres propios separados por coma\n"
-            "(ej. RF, dBm, mWh, PMIC, 47k, resistor, capacitor, charge beacon, TXRX, PCB):"
+        dlg = GlossaryDialog(
+            manager=self.glossary_manager,
+            theme_key=self.config.get("theme", "dark_carbon"),
         )
-        text, ok = QInputDialog.getMultiLineText(
-            self,
-            "Glosario Técnico Personalizado",
-            prompt,
-            current
+        dlg.library_changed.connect(
+            lambda: self.glossary_changed.emit(self.glossary_manager.get_all_terms_string())
         )
-        if ok:
-            cleaned = text.strip()
-            self.config["custom_glossary"] = cleaned
-            save_config(self.config)
-            self.glossary_changed.emit(cleaned)
+        dlg.exec()
 
     def ensure_on_screen(self):
         """Garantiza que la ventana sea visible dentro de alguna pantalla conectada."""
@@ -1129,8 +1381,9 @@ class SubtitleWindow(QWidget):
         geo = self.geometry()
         self.config["window_pos_x"] = geo.x()
         self.config["window_pos_y"] = geo.y()
-        self.config["window_width"] = geo.width()
-        self.config["window_height"] = geo.height()
+        if not self.is_mini_mode:
+            self.config["window_width"] = geo.width()
+            self.config["window_height"] = geo.height()
         save_config(self.config)
 
     # --- LÓGICA DE ARRASTRE DE VENTANA ---

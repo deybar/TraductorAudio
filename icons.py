@@ -295,5 +295,22 @@ def make_stroke_icon(name: str, color: str = "#f4f4f5", size: int = 14, stroke_w
         painter.drawLine(QPointF(16.8, 10.5), QPointF(20.0, 19.5))
         painter.drawLine(QPointF(14.7, 16.5), QPointF(18.8, 16.5))
 
+    elif name == "incognito":
+        # Sombrero minimalista + gafas discretas en trazos
+        # Ala del sombrero
+        painter.drawLine(QPointF(3.5, 11.5), QPointF(20.5, 11.5))
+        # Copa del sombrero
+        hat = QPainterPath()
+        hat.moveTo(6.5, 11.5)
+        hat.lineTo(8.0, 5.0)
+        hat.lineTo(12.0, 6.0)
+        hat.lineTo(16.0, 5.0)
+        hat.lineTo(17.5, 11.5)
+        painter.drawPath(hat)
+        # Gafas
+        painter.drawEllipse(QPointF(7.8, 16.2), 2.8, 2.8)
+        painter.drawEllipse(QPointF(16.2, 16.2), 2.8, 2.8)
+        painter.drawLine(QPointF(10.6, 16.0), QPointF(13.4, 16.0))
+
     painter.end()
     return QIcon(pixmap)

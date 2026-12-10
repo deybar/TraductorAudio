@@ -32,6 +32,8 @@ traducciones/
 
 # Configuración personal y secretos locales
 config.json
+biblioteca_*.json
+glosario_*.json
 .env
 .env.*
 !.env.example

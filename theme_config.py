@@ -105,6 +105,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "model_size": "base.en",
     "latency_mode": "sentence_complete",  # "sentence_complete", "ultra_fast", "balanced", "extended"
     "custom_glossary": "",
+    "glossary_library_path": "",
+    "offline_diarization_enabled": True,
+    "diarization_threshold": 0.58,
     "audio_source": "loopback",  # "loopback" o "microphone"
     "audio_device_index": None,
     "display_mode": "bilingual",  # "bilingual", "spanish_only", "english_only"
