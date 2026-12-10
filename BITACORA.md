@@ -63,6 +63,11 @@ flowchart LR
 
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.0.0/) y versionado semántico.
 
+### [2.0.0-dev] - 2026-12-10
+#### Añadido (Empaquetado Windows y Producción)
+- **Soporte Modo Congelado `.exe` (`theme_config.py`, `main.py`):** Persistencia segura de `config.json`, `traductor_audio.log` y `transcripciones/` bajo `%LOCALAPPDATA%\SuiteIALocal\TraductorAudio` cuando corre compilado con PyInstaller, más bandera CLI `--version`.
+- **Pipeline de Compilación y GitHub Releases (`build/build_windows.py`, `build/installer.iss`, `.github/workflows/release-windows.yml`):** Generación reproducible de `TraductorAudio-win64-portable.zip`, instalador individual `TraductorAudio-Setup-<ver>.exe` sin permisos de Admin y `SHA256SUMS.txt` en `windows-latest`.
+
 ### [1.5.0] - 2026-12-10
 #### Añadido (Issue #1 — Tri-Formato Completo)
 - **Exportación de Timeline `.json` Sincronizado (`transcript_logger.py`, `transcriber_engine.py`, `main.py`):** Generación atómica y en tiempo real de `transcripcion_<fecha>.json` (y `*_refinado.json` en refinamiento offline) sincronizado con `.wav` y `.md`, incluyendo `start_sec`, `end_sec`, `time_range`, `text_en`, `text_es`, `speakers` y metadatos de sesión, más acceso rápido desde bandeja (`test_timeline_json.py`).

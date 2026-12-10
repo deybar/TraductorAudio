@@ -15,8 +15,20 @@ import threading
 import logging
 from typing import Dict, Any, Optional
 
-APP_DIR = os.path.dirname(os.path.abspath(__file__))
-os.chdir(APP_DIR)
+if "--version" in sys.argv:
+    print("TraductorAudio v2.0.0")
+    sys.exit(0)
+
+IS_FROZEN = bool(getattr(sys, "frozen", False))
+APP_DIR = os.path.dirname(os.path.abspath(sys.executable if IS_FROZEN else __file__))
+if IS_FROZEN:
+    _local_app = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    USER_DATA_DIR = os.path.join(_local_app, "SuiteIALocal", "TraductorAudio")
+    os.makedirs(USER_DATA_DIR, exist_ok=True)
+else:
+    USER_DATA_DIR = APP_DIR
+
+os.chdir(USER_DATA_DIR if IS_FROZEN else APP_DIR)
 if APP_DIR not in sys.path:
     sys.path.insert(0, APP_DIR)
 
@@ -25,7 +37,7 @@ class FlushingFileHandler(logging.FileHandler):
         super().emit(record)
         self.flush()
 
-LOG_FILE = os.path.join(APP_DIR, "traductor_audio.log")
+LOG_FILE = os.path.join(USER_DATA_DIR, "traductor_audio.log")
 log_handlers = [FlushingFileHandler(LOG_FILE, encoding="utf-8", mode="a")]
 if sys.stdout is not None:
     log_handlers.append(logging.StreamHandler(sys.stdout))
@@ -128,9 +140,12 @@ class ApplicationManager:
         # Cola de transferencia entre hilos de audio e IA
         self.audio_queue = queue.Queue(maxsize=300)
 
-        # 1. Registrador de transcripción (.md principal + .txt respaldo + ruta .wav)
+        # 1. Registrador de transcripción (.md principal + .txt respaldo + .json + ruta .wav)
+        t_dir = self.config.get("transcripts_dir", "transcripciones")
+        if IS_FROZEN and t_dir == "transcripciones":
+            t_dir = os.path.join(USER_DATA_DIR, "transcripciones")
         self.logger_txt = TranscriptLogger(
-            base_dir=self.config.get("transcripts_dir", "transcripciones"),
+            base_dir=t_dir,
             auto_init=False
         )
 

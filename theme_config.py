@@ -5,9 +5,17 @@ Estilos optimizados para subtítulos cinematográficos flotantes y legibilidad s
 
 import json
 import os
+import sys
 from typing import Dict, Any
 
-CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
+if getattr(sys, "frozen", False):
+    _local_app = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    USER_DATA_DIR = os.path.join(_local_app, "SuiteIALocal", "TraductorAudio")
+    os.makedirs(USER_DATA_DIR, exist_ok=True)
+    CONFIG_FILE = os.path.join(USER_DATA_DIR, "config.json")
+else:
+    USER_DATA_DIR = os.path.dirname(os.path.abspath(__file__))
+    CONFIG_FILE = os.path.join(USER_DATA_DIR, "config.json")
 
 # Definición de 5 temas visuales inspirados en 08_TraductorLocal y ajustados para subtítulos
 THEMES: Dict[str, Dict[str, str]] = {
