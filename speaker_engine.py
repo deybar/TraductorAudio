@@ -4,8 +4,22 @@ Analiza huellas acústicas espectrales (pitch, centroide espectral, cruces por c
 para diferenciar a los participantes de la conversación (Hablante 1, Hablante 2, etc.) en tiempo real en CPU.
 """
 
+import os
+import logging
+import threading
+import urllib.request
 import numpy as np
-from typing import List, Dict, Optional
+from typing import List, Dict, Optional, Any
+from scipy import signal as scipy_signal
+from scipy.cluster.hierarchy import linkage, fcluster
+from scipy.spatial.distance import pdist
+
+_log = logging.getLogger("TraductorAudio.Speaker")
+_CAMPP_MODEL_NAME = "wespeaker_en_voxceleb_CAM++_LM.onnx"
+_CAMPP_MODEL_URL = (
+    "https://github.com/k2-fsa/sherpa-onnx/releases/download/"
+    "speaker-recongition-models/wespeaker_en_voxceleb_CAM++_LM.onnx"
+)
 
 class SpeakerIdentifier:
     def __init__(self, max_speakers: int = 8, similarity_threshold: float = 0.70):
@@ -181,3 +195,207 @@ class SpeakerIdentifier:
             # Si se alcanzó el máximo, asignar al más parecido
             self.last_speaker_id = best_speaker_id if best_speaker_id else 1
             return self.speakers[self.last_speaker_id]["name"]
+
+
+class OfflineAudioDiarizer:
+    """
+    Diarización neuronal offline para refinamiento post-sesión (`refine_from_wav`):
+    - Extrae embeddings de 512 dims con `wespeaker_en_voxceleb_CAM++_LM.onnx` (sherpa-onnx).
+    - Aplica clustering jerárquico aglomerativo por distancia coseno + absorción de micro-clusters.
+    - Fallback limpio a `SpeakerIdentifier.extract_voiceprint()` si ONNX no está disponible.
+    """
+
+    def __init__(
+        self,
+        distance_threshold: float = 0.58,
+        min_anchor_sec: float = 1.6,
+        num_threads: int = 4,
+        auto_download: bool = True,
+    ):
+        self.distance_threshold = float(distance_threshold)
+        self.min_anchor_sec = float(min_anchor_sec)
+        self.num_threads = max(1, int(num_threads))
+        self.auto_download = bool(auto_download)
+        cache_dir = os.path.join(os.path.expanduser("~"), ".cache", "asistente_reunion", "diarization")
+        os.makedirs(cache_dir, exist_ok=True)
+        self.model_path = os.path.join(cache_dir, _CAMPP_MODEL_NAME)
+        self._extractor: Any = None
+        self._lock = threading.Lock()
+        self._failed = False
+        self._fallback: Optional[SpeakerIdentifier] = None
+
+    def _get_extractor(self) -> Any:
+        if self._extractor is not None:
+            return self._extractor
+        if self._failed:
+            return None
+        with self._lock:
+            if self._extractor is not None:
+                return self._extractor
+            if self._failed:
+                return None
+            try:
+                import sherpa_onnx  # type: ignore
+
+                if not (os.path.exists(self.model_path) and os.path.getsize(self.model_path) >= 1_000_000):
+                    if not self.auto_download:
+                        self._failed = True
+                        return None
+                    tmp = f"{self.model_path}.tmp"
+                    try:
+                        urllib.request.urlretrieve(_CAMPP_MODEL_URL, tmp)
+                        os.replace(tmp, self.model_path)
+                    except Exception:
+                        if os.path.exists(tmp):
+                            os.remove(tmp)
+                        self._failed = True
+                        return None
+
+                cfg = sherpa_onnx.SpeakerEmbeddingExtractorConfig(
+                    model=self.model_path,
+                    num_threads=self.num_threads,
+                    debug=False,
+                    provider="cpu",
+                )
+                self._extractor = sherpa_onnx.SpeakerEmbeddingExtractor(cfg)
+                return self._extractor
+            except Exception as e:
+                _log.debug("OfflineAudioDiarizer fallback acústico (%s)", e)
+                self._failed = True
+                return None
+
+    def extract_embedding(self, audio: np.ndarray, sample_rate: int = 16000) -> Optional[np.ndarray]:
+        if audio is None or len(audio) < int(0.25 * sample_rate):
+            return None
+        samples = np.asarray(audio, dtype=np.float32)
+        if samples.ndim > 1:
+            samples = np.mean(samples, axis=1)
+        if float(np.sqrt(np.mean(samples ** 2))) < 1e-4:
+            return None
+        if sample_rate != 16000:
+            gcd = int(np.gcd(sample_rate, 16000))
+            samples = scipy_signal.resample_poly(samples, 16000 // gcd, sample_rate // gcd).astype(np.float32)
+            sample_rate = 16000
+        if len(samples) > int(8.0 * sample_rate):
+            samples = samples[: int(8.0 * sample_rate)]
+        samples = np.ascontiguousarray(samples, dtype=np.float32)
+
+        ext = self._get_extractor()
+        if ext is not None:
+            try:
+                with self._lock:
+                    stream = ext.create_stream()
+                    stream.accept_waveform(sample_rate=sample_rate, waveform=samples)
+                    stream.input_finished()
+                    if ext.is_ready(stream):
+                        vec = np.asarray(ext.compute(stream), dtype=np.float32)
+                        n = float(np.linalg.norm(vec))
+                        if n > 1e-6:
+                            return (vec / n).astype(np.float32)
+            except Exception:
+                pass
+
+        if self._fallback is None:
+            self._fallback = SpeakerIdentifier()
+        return self._fallback.extract_voiceprint(samples, sample_rate=sample_rate)
+
+    def assign_speakers(
+        self,
+        segments: List[Dict[str, Any]],
+        audio: np.ndarray,
+        sample_rate: int = 16000,
+        label_prefix: str = "Hablante",
+    ) -> List[Dict[str, Any]]:
+        """Asigna hablantes por clustering jerárquico sobre segmentos con `start_sec` y `end_sec`."""
+        out = [dict(s) for s in (segments or [])]
+        if len(out) <= 1 or audio is None or len(audio) == 0:
+            for item in out:
+                item["speaker"] = f"{label_prefix} 1"
+            return out
+
+        total_sec = len(audio) / float(sample_rate)
+        embs: List[Optional[np.ndarray]] = []
+        durs: List[float] = []
+        gaps: List[float] = []
+        prev_e = 0.0
+
+        for idx, s in enumerate(out):
+            st = max(0.0, float(s.get("start_sec", 0.0)))
+            en = max(st, float(s.get("end_sec", st)))
+            durs.append(en - st)
+            gaps.append(max(0.0, st - prev_e) if idx > 0 else 0.0)
+            prev_e = max(prev_e, en)
+            clip = audio[int(min(total_sec, st) * sample_rate) : int(min(total_sec, en) * sample_rate)]
+            embs.append(self.extract_embedding(clip, sample_rate=sample_rate))
+
+        valid = [i for i, e in enumerate(embs) if e is not None]
+        if len(valid) < 2:
+            for item in out:
+                item["speaker"] = f"{label_prefix} 1"
+            return out
+
+        anchors = [i for i in valid if durs[i] >= self.min_anchor_sec]
+        if len(anchors) < 2:
+            anchors = valid
+
+        E = np.stack([embs[i] for i in anchors]).astype(np.float32)
+        E = E / np.maximum(np.linalg.norm(E, axis=1, keepdims=True), 1e-6)
+        dists = np.clip(np.nan_to_num(pdist(E, metric="cosine"), nan=1.0), 0.0, 2.0)
+        raw_labels = fcluster(linkage(dists, method="average"), t=self.distance_threshold, criterion="distance")
+
+        clusters: Dict[int, Dict[str, Any]] = {}
+        for pos, seg_i in enumerate(anchors):
+            cid = int(raw_labels[pos])
+            c = clusters.setdefault(cid, {"indices": [], "dur": 0.0, "vecs": []})
+            c["indices"].append(seg_i)
+            c["dur"] += durs[seg_i]
+            c["vecs"].append(embs[seg_i])
+
+        for c in clusters.values():
+            cent = np.mean(np.stack(c["vecs"]), axis=0).astype(np.float32)
+            cn = float(np.linalg.norm(cent))
+            c["centroid"] = (cent / cn) if cn > 1e-6 else cent
+
+        majors = [cid for cid, c in clusters.items() if len(c["indices"]) >= 2 or c["dur"] >= 5.0]
+        if len(majors) >= 2:
+            for cid in [k for k, c in list(clusters.items()) if len(c["indices"]) == 1 and c["dur"] < 4.5]:
+                mc = clusters[cid]["centroid"]
+                best_maj = max(majors, key=lambda m: float(np.dot(mc, clusters[m]["centroid"])))
+                if float(np.dot(mc, clusters[best_maj]["centroid"])) >= 0.28:
+                    clusters[best_maj]["indices"].extend(clusters[cid]["indices"])
+                    clusters[best_maj]["dur"] += clusters[cid]["dur"]
+                    del clusters[cid]
+
+        assigned: List[Optional[int]] = [None] * len(out)
+        for cid, c in clusters.items():
+            for seg_i in c["indices"]:
+                assigned[seg_i] = cid
+
+        prev_cid: Optional[int] = None
+        for i in range(len(out)):
+            if assigned[i] is not None:
+                prev_cid = assigned[i]
+                continue
+            v = embs[i]
+            if v is not None:
+                best_c = max(
+                    clusters.keys(),
+                    key=lambda cid: float(np.dot(v, clusters[cid]["centroid"])) + (0.10 if prev_cid == cid and gaps[i] <= 1.0 else 0.0),
+                )
+                assigned[i] = best_c
+                prev_cid = best_c
+            elif prev_cid is not None:
+                assigned[i] = prev_cid
+
+        first_cid = next((c for c in assigned if c is not None), 1)
+        cids = [c if c is not None else first_cid for c in assigned]
+        for i in range(1, len(cids) - 1):
+            if durs[i] < 1.8 and cids[i - 1] == cids[i + 1] and cids[i] != cids[i - 1] and gaps[i] <= 1.0 and gaps[i + 1] <= 1.0:
+                cids[i] = cids[i - 1]
+
+        remap: Dict[int, int] = {}
+        for idx, cid in enumerate(cids):
+            if cid not in remap:
+                remap[cid] = len(remap) + 1
+            out[idx]["speaker"] = f"{label_prefix} {remap[cid]}"
+        return out
