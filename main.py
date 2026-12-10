@@ -160,6 +160,7 @@ class ApplicationManager:
             glossary_manager=self.glossary_manager,
             offline_diarization_enabled=bool(self.config.get("offline_diarization_enabled", True)),
             diarization_threshold=float(self.config.get("diarization_threshold", 0.58)),
+            audio_time_provider=self.recorder.get_duration_sec,
         )
 
         # 4. Ventana Flotante de Subtítulos
@@ -300,6 +301,10 @@ class ApplicationManager:
         # Reproducir audio .wav actual
         act_open_wav = tray_menu.addAction("🎵 Reproducir audio actual (.wav)")
         act_open_wav.triggered.connect(self.logger_txt.open_current_audio)
+
+        # Abrir timeline .json sincronizado
+        act_open_json = tray_menu.addAction("📊 Abrir timeline sincronizado (.json)")
+        act_open_json.triggered.connect(self.logger_txt.open_current_json)
 
         # Abrir respaldo .txt
         act_open_txt = tray_menu.addAction("📝 Abrir respaldo en texto (.txt)")

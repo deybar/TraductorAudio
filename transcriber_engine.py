@@ -159,6 +159,7 @@ class LiveTranscriber:
         glossary_manager: Optional[Any] = None,
         offline_diarization_enabled: bool = True,
         diarization_threshold: float = 0.58,
+        audio_time_provider: Optional[Callable[[], float]] = None,
     ):
         self.audio_queue = audio_queue
         self.model_size = model_size
@@ -168,6 +169,7 @@ class LiveTranscriber:
         self.glossary_manager = glossary_manager
         self.offline_diarization_enabled = bool(offline_diarization_enabled)
         self.diarization_threshold = float(diarization_threshold)
+        self.audio_time_provider = audio_time_provider
         self.on_subtitle_ready = on_subtitle_ready
         self.on_draft_ready = on_draft_ready
         self.on_status = on_status
@@ -712,7 +714,23 @@ class LiveTranscriber:
             full_text_es = self.translator.translate_en_to_es(full_text_en, beam_size=commit_beam)
 
             if self.logger:
-                self.logger.log_entry(speaker, full_text_en, full_text_es)
+                start_sec = None
+                end_sec = None
+                if callable(self.audio_time_provider):
+                    try:
+                        seg_dur = len(combined_audio) / float(sr)
+                        end_sec = max(0.0, float(self.audio_time_provider()))
+                        start_sec = max(0.0, end_sec - seg_dur)
+                    except Exception:
+                        start_sec = None
+                        end_sec = None
+                self.logger.log_entry(
+                    speaker,
+                    full_text_en,
+                    full_text_es,
+                    start_sec=start_sec,
+                    end_sec=end_sec,
+                )
 
             if self.on_subtitle_ready:
                 self.on_subtitle_ready(speaker, full_text_en, full_text_es)
@@ -851,6 +869,42 @@ class LiveTranscriber:
 
                 with open(refined_md, "w", encoding="utf-8") as f:
                     f.write("\n".join(lines))
+
+                # Guardar también timeline JSON refinado sincronizado con el .wav
+                refined_json = f"{base}_refinado.json"
+                total_dur = max((float(blk["end_sec"]) for blk in enriched_blocks), default=0.0)
+                distinct_speakers = sorted(list(set(blk["speaker"] for blk in enriched_blocks if blk.get("speaker"))))
+                json_segments = [
+                    {
+                        "id": idx,
+                        "start": round(float(blk["start_sec"]), 2),
+                        "end": round(float(blk["end_sec"]), 2),
+                        "start_sec": round(float(blk["start_sec"]), 2),
+                        "end_sec": round(float(blk["end_sec"]), 2),
+                        "time_range": f"{_fmt(blk['start_sec'])} ➔ {_fmt(blk['end_sec'])}",
+                        "speaker": blk["speaker"],
+                        "source": "pc",
+                        "text_en": blk["text"],
+                        "text_es": blk["es"],
+                        "text": blk["es"],
+                    }
+                    for idx, blk in enumerate(enriched_blocks, start=1)
+                ]
+                refined_payload = {
+                    "session_id": f"{os.path.basename(base)}_refinado",
+                    "app": "traductor_audio",
+                    "title": "Transcripción y Traducción Refinada",
+                    "date": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "audio_file": os.path.basename(wav_path),
+                    "markdown_file": os.path.basename(refined_md),
+                    "duration_seconds": round(total_dur, 2),
+                    "duration_formatted": _fmt(total_dur),
+                    "speakers": distinct_speakers,
+                    "total_segments": len(json_segments),
+                    "segments": json_segments,
+                }
+                with open(refined_json, "w", encoding="utf-8") as jf:
+                    json.dump(refined_payload, jf, ensure_ascii=False, indent=2)
 
                 if on_done:
                     on_done(True, refined_md, pairs)
