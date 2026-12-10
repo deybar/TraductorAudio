@@ -19,7 +19,7 @@ from scipy import signal as scipy_signal
 from faster_whisper import WhisperModel
 from faster_whisper.vad import get_vad_model
 
-from speaker_engine import SpeakerIdentifier
+from speaker_engine import SpeakerIdentifier, OfflineAudioDiarizer
 from translator_engine import LocalTranslator
 from transcript_logger import TranscriptLogger
 
@@ -64,12 +64,7 @@ LATENCY_PRESETS: Dict[str, Dict[str, Any]] = {
     }
 }
 
-_TECH_PROMPT_EN = (
-    "Technical engineering discussion: STM32, CM5, DevOps, protocol, heartbeat, keep alive, "
-    "acknowledgement, error condition, RF energy, dBm, micro watts, mWh, PMIC, PCB, "
-    "resistor, 47k, capacitor, charge beacon, base station, TXRX, antenna, firmware, "
-    "prototyping, hardware, software, IoT, cloud, API."
-)
+_TECH_PROMPT_EN = "Accurate transcription of a professional technical discussion in English."
 
 # Palabras finales que indican que la frase en inglés aún NO terminó (cola sintáctica colgada)
 _INCOMPLETE_TAILS = {
@@ -160,13 +155,19 @@ class LiveTranscriber:
         on_subtitle_ready: Optional[Callable[[str, str, str], None]] = None,
         on_draft_ready: Optional[Callable[[str, str, str], None]] = None,
         on_status: Optional[Callable[[str], None]] = None,
-        logger: Optional[TranscriptLogger] = None
+        logger: Optional[TranscriptLogger] = None,
+        glossary_manager: Optional[Any] = None,
+        offline_diarization_enabled: bool = True,
+        diarization_threshold: float = 0.58,
     ):
         self.audio_queue = audio_queue
         self.model_size = model_size
         self.sample_rate = sample_rate
         self.latency_mode = latency_mode if latency_mode in LATENCY_PRESETS else "sentence_complete"
         self.custom_glossary = (custom_glossary or "").strip()
+        self.glossary_manager = glossary_manager
+        self.offline_diarization_enabled = bool(offline_diarization_enabled)
+        self.diarization_threshold = float(diarization_threshold)
         self.on_subtitle_ready = on_subtitle_ready
         self.on_draft_ready = on_draft_ready
         self.on_status = on_status
@@ -201,10 +202,31 @@ class LiveTranscriber:
     def set_custom_glossary(self, glossary: str):
         self.custom_glossary = (glossary or "").strip()
 
+    def set_glossary_manager(self, manager: Optional[Any]):
+        self.glossary_manager = manager
+
+    def _get_effective_prompt_glossary(self) -> str:
+        if self.glossary_manager is not None:
+            terms = self.glossary_manager.build_asr_prompt_terms(max_chars=520, max_terms=55)
+            if terms:
+                return terms
+        return self.custom_glossary
+
+    def _get_hotwords(self) -> Optional[str]:
+        if self.glossary_manager is not None:
+            return self.glossary_manager.build_hotwords_string(max_chars=400, max_terms=45)
+        return None
+
+    def _apply_glossary_postprocess(self, text: str) -> str:
+        if self.glossary_manager is not None and text:
+            return self.glossary_manager.apply_alias_corrections(text)
+        return text
+
     def _build_initial_prompt(self) -> str:
         parts = [_TECH_PROMPT_EN]
-        if self.custom_glossary:
-            parts.append(f"Glossary: {self.custom_glossary}")
+        effective_glossary = self._get_effective_prompt_glossary()
+        if effective_glossary:
+            parts.append(f"Glossary: {effective_glossary}")
         if self._last_context_en:
             parts.append(self._last_context_en[-140:])
         return " ".join(parts).strip()
@@ -427,6 +449,8 @@ class LiveTranscriber:
             preset = LATENCY_PRESETS.get(self.latency_mode, LATENCY_PRESETS["sentence_complete"])
             silence_threshold = preset["silence_rms"]
             min_speech = preset["min_speech"]
+            min_valid_speech = float(preset.get("min_valid_speech", min(0.45, min_speech)))
+            short_flush_pause = float(preset.get("short_flush_pause", max(preset["pause_trigger"], 1.25)))
             max_speech = preset["max_speech"]
             pause_trigger = preset["pause_trigger"]
             draft_interval = float(preset.get("draft_interval", 0.0))
@@ -463,7 +487,7 @@ class LiveTranscriber:
                 if buffer_chunks:
                     buffer_chunks.append(chunk)
                     silence_duration += chunk_duration
-                    if speech_duration < min_speech and silence_duration >= pause_trigger:
+                    if speech_duration < min_valid_speech and silence_duration >= pause_trigger:
                         buffer_chunks.clear()
                         speech_duration = 0.0
                         silence_duration = 0.0
@@ -493,6 +517,8 @@ class LiveTranscriber:
                 elif speech_duration >= max_speech:
                     should_transcribe = True
                     cut_by_max = True
+            elif speech_duration >= min_valid_speech and silence_duration >= short_flush_pause:
+                should_transcribe = True
 
             if should_transcribe:
                 raw_buffer = np.concatenate(buffer_chunks)
@@ -558,6 +584,7 @@ class LiveTranscriber:
 
     def _run_whisper_on_audio(self, conditioned_audio: np.ndarray, beam_size: int = 2, vad_filter: bool = False):
         prompt_ctx = self._build_initial_prompt()
+        hotwords = self._get_hotwords()
         with self._model_lock:
             segments, _info = self.whisper_model.transcribe(
                 conditioned_audio,
@@ -565,6 +592,7 @@ class LiveTranscriber:
                 best_of=max(1, beam_size),
                 language="en",
                 initial_prompt=prompt_ctx,
+                hotwords=hotwords,
                 condition_on_previous_text=False,
                 without_timestamps=True,
                 temperature=0.0,
@@ -579,7 +607,7 @@ class LiveTranscriber:
             logprobs = []
             no_speech_probs = []
             for seg in segments:
-                text_clean = seg.text.strip()
+                text_clean = self._apply_glossary_postprocess(seg.text.strip())
                 if not text_clean:
                     continue
                 if getattr(seg, "compression_ratio", 1.0) > 2.0:
@@ -729,6 +757,7 @@ class LiveTranscriber:
 
                 conditioned = self._condition_and_normalize_audio(audio)
                 prompt_ctx = self._build_initial_prompt()
+                hotwords = self._get_hotwords()
 
                 with self._model_lock:
                     segments, _info = self.whisper_model.transcribe(
@@ -737,31 +766,66 @@ class LiveTranscriber:
                         best_of=5,
                         language="en",
                         initial_prompt=prompt_ctx,
+                        hotwords=hotwords,
                         condition_on_previous_text=True,
                         temperature=0.0,
                         repetition_penalty=1.12,
                         no_repeat_ngram_size=3,
                         vad_filter=True,
                     )
-                    seg_texts = [s.text.strip() for s in segments if s.text and s.text.strip() and not _is_repetitive_hallucination(s.text.strip())]
+                    raw_segs = []
+                    for s in segments:
+                        txt = self._apply_glossary_postprocess(s.text.strip()) if s.text else ""
+                        if not txt or _is_repetitive_hallucination(txt):
+                            continue
+                        s_sec = max(0.0, float(getattr(s, "start", 0.0)))
+                        e_sec = max(s_sec, float(getattr(s, "end", s_sec)))
+                        raw_segs.append({"start_sec": s_sec, "end_sec": e_sec, "text": txt, "speaker": "Hablante 1"})
 
-                if not seg_texts:
+                if not raw_segs:
                     if on_done:
                         on_done(False, "No se detectó habla utilizable en el archivo .wav.", [])
                     return
 
-                # Agrupar segmentos en oraciones completas antes de traducir
+                if self.offline_diarization_enabled and len(raw_segs) > 1:
+                    if on_progress:
+                        on_progress("Identificando hablantes con diarización neuronal offline...")
+                    try:
+                        diarizer = OfflineAudioDiarizer(distance_threshold=self.diarization_threshold)
+                        raw_segs = diarizer.assign_speakers(raw_segs, conditioned, sample_rate=16000, label_prefix="Hablante")
+                    except Exception:
+                        pass
+
+                # Consolidar por hablante e idea/oración completa antes de traducir
+                blocks: List[Dict[str, Any]] = []
+                cur: Optional[Dict[str, Any]] = None
+                for seg in raw_segs:
+                    txt = seg["text"]
+                    spk = seg["speaker"]
+                    if cur is None:
+                        cur = {"speaker": spk, "start_sec": seg["start_sec"], "end_sec": seg["end_sec"], "text": txt}
+                        continue
+                    gap = max(0.0, seg["start_sec"] - cur["end_sec"])
+                    cur_dur = cur["end_sec"] - cur["start_sec"]
+                    if cur["speaker"] == spk and gap <= 4.0 and not (is_sentence_complete(cur["text"]) and (cur_dur >= 25.0 or len(cur["text"]) >= 220)):
+                        cur["end_sec"] = max(cur["end_sec"], seg["end_sec"])
+                        cur["text"] = f"{cur['text']} {txt}".strip()
+                    else:
+                        blocks.append(cur)
+                        cur = {"speaker": spk, "start_sec": seg["start_sec"], "end_sec": seg["end_sec"], "text": txt}
+                if cur is not None:
+                    blocks.append(cur)
+
                 pairs: List[tuple] = []
-                buf_en = ""
-                for txt in seg_texts:
-                    buf_en = (buf_en + " " + txt).strip() if buf_en else txt
-                    if is_sentence_complete(buf_en) or len(buf_en) >= 220:
-                        es = self.translator.translate_en_to_es(buf_en, beam_size=3)
-                        pairs.append((buf_en, es))
-                        buf_en = ""
-                if buf_en:
-                    es = self.translator.translate_en_to_es(buf_en, beam_size=3)
-                    pairs.append((buf_en, es))
+                enriched_blocks: List[Dict[str, Any]] = []
+                for blk in blocks:
+                    es = self.translator.translate_en_to_es(blk["text"], beam_size=3)
+                    pairs.append((blk["text"], es))
+                    enriched_blocks.append({**blk, "es": es})
+
+                def _fmt(sec: float) -> str:
+                    si = max(0, int(sec))
+                    return f"{si // 60:02d}:{si % 60:02d}"
 
                 # Guardar versión refinada .md junto al .wav
                 base, _ = os.path.splitext(wav_path)
@@ -777,9 +841,12 @@ class LiveTranscriber:
                     "# Transcripción y Traducción Refinada",
                     "",
                 ]
-                for en_s, es_s in pairs:
-                    lines.append(f"**ES:** {es_s}")
-                    lines.append(f"> *EN:* {en_s}")
+                for blk in enriched_blocks:
+                    ts_range = f"{_fmt(blk['start_sec'])} ➔ {_fmt(blk['end_sec'])}"
+                    lines.append(f"### `[{ts_range}]` — {blk['speaker']}")
+                    lines.append("")
+                    lines.append(f"**ES:** {blk['es']}")
+                    lines.append(f"> *EN:* {blk['text']}")
                     lines.append("")
 
                 with open(refined_md, "w", encoding="utf-8") as f:

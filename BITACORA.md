@@ -63,6 +63,16 @@ flowchart LR
 
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.0.0/) y versionado semántico.
 
+### [1.4.0] - 2026-12-10
+#### Añadido / Mejorado
+- **Biblioteca Personal de Glosario Externa (`glossary_manager.py`, `glossary_dialog.py`, `transcriber_engine.py`):** Gestión visual de términos/frases propias y alias fonéticos compartida en `%LOCALAPPDATA%\SuiteIALocal\glosario\biblioteca_glosario.json` (fuera del repositorio), exportable e importable (`.json`, `.txt`, `.csv`), inyectada como `initial_prompt` + `hotwords` de Faster-Whisper.
+- **Vista Miniatura y Modo Incógnito (`subtitle_window.py`, `icons.py`, `main.py`):** Botón flecha (`collapse_left`) que contrae los subtítulos a una cápsula de `36 px` con punto verde reactivo y tiempo transcurrido (sin reloj), botón e icono `"incognito"` (`Ctrl+Shift+H`) y publicación atómica de estado en `%LOCALAPPDATA%\SuiteIALocal\status_traductor_audio.json` hacia el Widget Lanzador.
+- **Diarización Neuronal Offline en Refinamiento (`speaker_engine.py`, `transcriber_engine.py`):** Nuevo `OfflineAudioDiarizer` (`wespeaker_en_voxceleb_CAM++_LM.onnx` + clustering jerárquico) y consolidación por hablante e idea completa en `*_refinado.md`.
+
+#### Corregido / Seguridad
+- **Privacidad y Limpieza de Prompts (`transcriber_engine.py`, `subtitle_window.py`, `scripts/security_precommit_check.py`):** Eliminados términos de hardware específicos del prompt base por defecto y ejemplos, sustituido por prompt neutro + guardián pre-commit de privacidad.
+- **Frases Cortas en VAD (`transcriber_engine.py`):** Separación de `min_valid_speech` (`0.45 s`) con `short_flush_pause` (`1.25 s`) para no descartar frases breves válidas.
+
 ### [1.3.0] - 2026-12-02
 #### Añadido
 - **Botón de Grabación de 3 Estados (`subtitle_window.py`, `main.py`):** Botón principal siempre visible en la barra superior con transición visual clara: rojo (`Iniciar grabación`) → verde (`Grabando`) → amarillo con icono de reloj de arena (`Deteniendo...`) → rojo al confirmar guardado, acompañado de popover flotante no bloqueante (`StopConfirmPopup`) junto al botón. Se retiró el botón redundante `➕ Sesión`.

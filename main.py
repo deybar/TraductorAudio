@@ -8,11 +8,12 @@ Guarda automáticamente la conversación con identificación de interlocutores e
 
 import os
 import sys
+import json
 import time
 import queue
 import threading
 import logging
-from typing import Dict, Any
+from typing import Dict, Any, Optional
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 os.chdir(APP_DIR)
@@ -47,6 +48,7 @@ from audio_recorder import AudioStreamRecorder
 from transcriber_engine import LiveTranscriber
 from transcript_logger import TranscriptLogger
 from subtitle_window import SubtitleWindow
+from glossary_manager import GlossaryManager
 
 SOCKET_NAME = "TraductorAudio_SingleInstance_2026"
 
@@ -116,6 +118,12 @@ class ApplicationManager:
         self.app = app
         self.config = load_config()
         self.bridge = SignalBridge()
+        self.is_incognito: bool = False
+        self._runtime_status_path = self._get_runtime_status_path()
+
+        # Biblioteca externa compartida de Glosario (fuera del repositorio)
+        self.glossary_manager = GlossaryManager(self.config.get("glossary_library_path") or None)
+        self.glossary_manager.migrate_legacy_string(self.config.get("custom_glossary", ""))
 
         # Cola de transferencia entre hilos de audio e IA
         self.audio_queue = queue.Queue(maxsize=300)
@@ -148,11 +156,14 @@ class ApplicationManager:
             on_subtitle_ready=lambda spk, en, es: self.bridge.subtitle_received.emit(spk, en, es),
             on_draft_ready=lambda spk, en, es: self.bridge.draft_received.emit(spk, en, es),
             on_status=lambda msg: self.bridge.status_received.emit(msg),
-            logger=self.logger_txt
+            logger=self.logger_txt,
+            glossary_manager=self.glossary_manager,
+            offline_diarization_enabled=bool(self.config.get("offline_diarization_enabled", True)),
+            diarization_threshold=float(self.config.get("diarization_threshold", 0.58)),
         )
 
         # 4. Ventana Flotante de Subtítulos
-        self.subtitle_win = SubtitleWindow(self.config)
+        self.subtitle_win = SubtitleWindow(self.config, glossary_manager=self.glossary_manager)
 
         # Sincronizar estado inicial de mute del micrófono con Windows
         initial_mic_muted = SystemMicController.get_mute()
@@ -183,8 +194,57 @@ class ApplicationManager:
         self.subtitle_win.model_changed.connect(self._handle_model_changed)
         self.subtitle_win.glossary_changed.connect(self._handle_glossary_changed)
         self.subtitle_win.refine_wav_requested.connect(self._handle_refine_wav)
+        self.subtitle_win.incognito_requested.connect(self.enter_incognito_mode)
+        self.subtitle_win.timer_ticked.connect(lambda _s: self._publish_runtime_status())
 
         self._setup_tray()
+        self._publish_runtime_status()
+
+    @staticmethod
+    def _get_runtime_status_path() -> str:
+        base_dir = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+        status_dir = os.path.join(base_dir, "SuiteIALocal")
+        try:
+            os.makedirs(status_dir, exist_ok=True)
+        except Exception:
+            pass
+        return os.path.join(status_dir, "status_traductor_audio.json")
+
+    def _publish_runtime_status(self, state_override: Optional[str] = None):
+        if not self._runtime_status_path:
+            return
+        if state_override:
+            state_val = state_override
+        elif self.subtitle_win.is_stopping:
+            state_val = "stopping"
+        elif self.subtitle_win.is_recording and self.subtitle_win.is_paused:
+            state_val = "paused"
+        elif self.subtitle_win.is_recording:
+            state_val = "recording"
+        else:
+            state_val = "idle"
+        payload = {
+            "app_id": "traductor_audio",
+            "state": state_val,
+            "elapsed_seconds": int(getattr(self.subtitle_win, "elapsed_seconds", 0)),
+            "is_paused": bool(self.subtitle_win.is_paused),
+            "is_incognito": bool(self.is_incognito),
+            "is_mic_muted": bool(self.subtitle_win.is_mic_muted),
+            "bg_jobs": 0,
+            "pid": os.getpid(),
+            "updated_at": time.time(),
+        }
+        tmp_path = f"{self._runtime_status_path}.tmp"
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh)
+            os.replace(tmp_path, self._runtime_status_path)
+        except Exception:
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
 
     def _setup_tray(self):
         """Configura el menú y el icono en la bandeja del sistema de Windows."""
@@ -208,8 +268,11 @@ class ApplicationManager:
         """)
 
         # Acción Mostrar/Ocultar
-        self.act_show = tray_menu.addAction("👁️ Mostrar / Ocultar Subtítulos")
+        self.act_show = tray_menu.addAction("👁️ Mostrar / Salir de Incógnito")
         self.act_show.triggered.connect(self._toggle_window_visibility)
+
+        act_incog = tray_menu.addAction("🕶️ Modo Incógnito (Ocultar)")
+        act_incog.triggered.connect(self.enter_incognito_mode)
 
         # Acción Iniciar / Detener Grabación
         self.act_record = tray_menu.addAction("⏺ Iniciar grabación")
@@ -261,12 +324,27 @@ class ApplicationManager:
             self._toggle_window_visibility()
 
     def _toggle_window_visibility(self):
-        if self.subtitle_win.isVisible():
+        if self.subtitle_win.isVisible() and not self.is_incognito:
             self.subtitle_win.hide()
         else:
             self.activate_window()
 
+    def enter_incognito_mode(self):
+        self.is_incognito = True
+        if hasattr(self.subtitle_win, "stop_confirm_popup"):
+            self.subtitle_win.stop_confirm_popup.hide()
+        self.subtitle_win.hide()
+        if hasattr(self, "tray") and self.tray:
+            self.tray.setToolTip("Traductor de Audio")
+        self._publish_runtime_status()
+        logger.info("Modo incógnito activado en Traductor de Audio.")
+
     def activate_window(self):
+        if self.is_incognito:
+            self.is_incognito = False
+            if hasattr(self, "tray") and self.tray:
+                self.tray.setToolTip("Traductor de Audio en Tiempo Real (100% Local / Privado)")
+            self._publish_runtime_status()
         self.subtitle_win.desktop_controller.bring_to_current_desktop_and_screen(
             activate=True,
             prefer_cursor_screen=False,
@@ -277,6 +355,7 @@ class ApplicationManager:
         self.audio_capture.set_paused(is_paused)
         self.recorder.set_paused(is_paused)
         self.act_pause.setText("▶️ Reanudar traducción" if is_paused else "⏸️ Pausar traducción")
+        self._publish_runtime_status()
 
     def _toggle_source(self):
         src = self.subtitle_win.current_source
@@ -298,6 +377,7 @@ class ApplicationManager:
         self.audio_capture.start(source=src)
         self.act_record.setText("⏹ Detener grabación")
         self.act_pause.setText("⏸️ Pausar traducción")
+        self._publish_runtime_status()
         logger.info(f"Grabación iniciada. Markdown: {new_md_file} | Audio: {wav_path}")
 
     def _handle_stop_recording(self):
@@ -325,6 +405,7 @@ class ApplicationManager:
         self.subtitle_win.finish_stopping_recording()
         self.act_record.setText("⏺ Iniciar grabación")
         self.act_pause.setText("⏸️ Pausar traducción")
+        self._publish_runtime_status()
         if saved_path:
             filename = os.path.basename(saved_path)
             logger.info(f"Grabación detenida y guardada en: {saved_path} (+ .wav y respaldo .txt)")
@@ -354,13 +435,15 @@ class ApplicationManager:
         logger.info(f"Modelo de voz actualizado a: {model_key}")
 
     def _handle_glossary_changed(self, glossary: str):
+        self.glossary_manager.load()
+        self.transcriber.set_glossary_manager(self.glossary_manager)
         self.transcriber.set_custom_glossary(glossary)
-        count = len([w for w in glossary.replace("\n", ",").split(",") if w.strip()])
-        logger.info(f"Glosario técnico actualizado ({count} términos).")
+        _, count = self.glossary_manager.get_counts()
+        logger.info(f"Biblioteca de glosario técnico actualizada ({count} términos activos).")
         self.subtitle_win.add_subtitle(
             "Sistema",
-            f"Technical glossary updated ({count} terms).",
-            f"Glosario técnico actualizado ({count} términos)."
+            f"Technical glossary library updated ({count} active terms).",
+            f"Biblioteca de glosario actualizada ({count} términos activos)."
         )
 
     def _handle_refine_wav(self):
@@ -436,6 +519,7 @@ class ApplicationManager:
 
     def _quit(self):
         logger.info("Cerrando Traductor de Audio...")
+        self._publish_runtime_status(state_override="closed")
         self.audio_capture.stop()
         if self.subtitle_win.is_recording:
             audio_meta = self.recorder.stop_recording() or {}
