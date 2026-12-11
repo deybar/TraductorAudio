@@ -19,6 +19,27 @@ if "--version" in sys.argv:
     print("TraductorAudio v2.0.0")
     sys.exit(0)
 
+if "--prepare-models" in sys.argv:
+    try:
+        from faster_whisper import WhisperModel
+        from theme_config import load_config as _load_cfg
+        from translator_engine import LocalTranslator
+        from speaker_engine import OfflineAudioDiarizer
+
+        _cfg = _load_cfg()
+        _model_size = _cfg.get("model_size", "base.en")
+        print(f"Preparando Whisper ({_model_size})...", flush=True)
+        WhisperModel(_model_size, device="cpu", compute_type="int8")
+        print("Preparando traductor Argos EN->ES...", flush=True)
+        LocalTranslator()._load_or_install_models()
+        print("Preparando diarizador CAM++ ONNX...", flush=True)
+        OfflineAudioDiarizer(auto_download=True)._get_extractor()
+        print("Modelos listos.", flush=True)
+        sys.exit(0)
+    except Exception as exc:
+        print(f"Error preparando modelos: {exc}", flush=True)
+        sys.exit(1)
+
 IS_FROZEN = bool(getattr(sys, "frozen", False))
 APP_DIR = os.path.dirname(os.path.abspath(sys.executable if IS_FROZEN else __file__))
 if IS_FROZEN:
