@@ -22,7 +22,7 @@ El proyecto captura el audio reproducido por el ordenador en Windows (reuniones 
 
 | ID | Área | Descripción de la Oportunidad / Deuda | Prioridad |
 |---|---|---|---|
-| **DT-TA01** | **Ecosistema Tri-Formato** | Incorporado formato principal Markdown (`.md`) con Frontmatter YAML, grabación streaming `.wav` (16 kHz mono) y respaldo `.txt` sincronizado. Pendiente solo `.json` timeline para frontend. | **Parcialmente Resuelto (v1.3.0)** |
+| **DT-TA01** | **Ecosistema Tri-Formato** | Incorporado formato principal Markdown (`.md`) con Frontmatter YAML, grabación streaming `.wav` (16 kHz mono), timeline `.json` sincronizado y respaldo `.txt`. | **Resuelto (v1.5.0 / Issue #1)** |
 | **DT-TA02** | **Modo Cápsula Zen** | En momentos donde solo se desea registrar la sesión sin ver subtítulos en pantalla, implementar un modo colapsable mínimo similar al Asistente de Reunión. | **Media** |
 | **DT-TA03** | **Captura Dual de Micrófono** | Extender opcionalmente la captura al micrófono del usuario (modo bidireccional) como lo hace `10_Asistente-de-reunion`. | **Media** |
 | **DT-TA04** | **Aceleración GPU Opcional** | Permitir conmutación a CUDA/DirectML si el usuario dispone de GPU NVIDIA dedicada para modelos más grandes (`small.en` o `base.en`). | **Baja** |
@@ -47,7 +47,7 @@ flowchart LR
 ### 🔹 Fase 2: Protocolo Tri-Formato Sincronizado (En Progreso - v1.3.0)
 - [x] Integración del módulo de grabación continua `AudioStreamRecorder` a `.wav` (16 kHz mono PCM).
 - [x] Generación simultánea de transcripción en **Markdown (`.md`)** bilingüe con Frontmatter YAML, tabla de sesión, resumen de cierre y respaldo `.txt`.
-- [ ] Generación de **Timeline JSON (`.json`)** con timestamps relativos al audio `{start_sec, end_sec, en_text, es_text, speaker}` para el frontend interactivo.
+- [x] Generación de **Timeline JSON (`.json`)** con timestamps relativos al audio `{start_sec, end_sec, text_en, text_es, speaker}` para el frontend interactivo.
 
 ### 🔹 Fase 3: Modo Zen y Atajos de Teclado
 - [ ] Incorporación del widget de onda de audio reactiva para supervisión silenciosa.
@@ -62,6 +62,15 @@ flowchart LR
 ## 📝 4. Registro Histórico de Cambios (Changelog)
 
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.0.0/) y versionado semántico.
+
+### [2.0.0-dev] - 2026-12-10
+#### Añadido (Empaquetado Windows y Producción)
+- **Soporte Modo Congelado `.exe` (`theme_config.py`, `main.py`):** Persistencia segura de `config.json`, `traductor_audio.log` y `transcripciones/` bajo `%LOCALAPPDATA%\SuiteIALocal\TraductorAudio` cuando corre compilado con PyInstaller, más bandera CLI `--version`.
+- **Pipeline de Compilación y GitHub Releases (`build/build_windows.py`, `build/installer.iss`, `.github/workflows/release-windows.yml`):** Generación reproducible de `TraductorAudio-win64-portable.zip`, instalador individual `TraductorAudio-Setup-<ver>.exe` sin permisos de Admin y `SHA256SUMS.txt` en `windows-latest`.
+
+### [1.5.0] - 2026-12-10
+#### Añadido (Issue #1 — Tri-Formato Completo)
+- **Exportación de Timeline `.json` Sincronizado (`transcript_logger.py`, `transcriber_engine.py`, `main.py`):** Generación atómica y en tiempo real de `transcripcion_<fecha>.json` (y `*_refinado.json` en refinamiento offline) sincronizado con `.wav` y `.md`, incluyendo `start_sec`, `end_sec`, `time_range`, `text_en`, `text_es`, `speakers` y metadatos de sesión, más acceso rápido desde bandeja (`test_timeline_json.py`).
 
 ### [1.4.0] - 2026-12-10
 #### Añadido / Mejorado

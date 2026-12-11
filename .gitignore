@@ -4,6 +4,14 @@ env/
 venv/
 *.venv/
 
+# Empaquetado / binarios locales
+dist/
+build/work/
+build/output/
+*.exe
+*.zip
+*.spec
+
 # Caches de Python
 __pycache__/
 *.py[cod]
