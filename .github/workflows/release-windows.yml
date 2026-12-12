@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Versión semántica (ej. 2.0.0)"
+        description: "Versión semántica (ej. 2.0.1)"
         required: false
-        default: "2.0.0"
+        default: "2.0.1"
 
 permissions:
   contents: write
@@ -37,7 +37,7 @@ jobs:
         shell: pwsh
         run: |
           $raw = "${{ github.ref_name }}"
-          if ($raw.StartsWith("v")) { $v = $raw.Substring(1) } elseif ("${{ inputs.version }}") { $v = "${{ inputs.version }}" } else { $v = "2.0.0" }
+          if ($raw.StartsWith("v")) { $v = $raw.Substring(1) } elseif ("${{ inputs.version }}") { $v = "${{ inputs.version }}" } else { $v = "2.0.1" }
           echo "version=$v" >> $env:GITHUB_OUTPUT
 
       - name: Compilar paquete portable e instalador Windows
@@ -49,6 +49,8 @@ jobs:
         shell: pwsh
         run: |
           & ".\dist\stage\TraductorAudio\TraductorAudio.exe" --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & ".\dist\stage\TraductorAudio\TraductorAudio.exe" --check-imports
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Subir artefactos de compilación
