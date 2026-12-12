@@ -15,9 +15,53 @@ import threading
 import logging
 from typing import Dict, Any, Optional
 
+_DLL_DIR_HANDLES = []
+
+
+def _register_frozen_dll_dirs():
+    """Registra _internal y carpetas *.libs en Windows frozen para cargar DLLs nativas sin error."""
+    if not getattr(sys, "frozen", False) or not hasattr(os, "add_dll_directory"):
+        return
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(sys.executable)))
+    candidates = [base]
+    try:
+        for entry in os.listdir(base):
+            full = os.path.join(base, entry)
+            if os.path.isdir(full) and entry.endswith(".libs"):
+                candidates.append(full)
+    except OSError:
+        pass
+    for d in candidates:
+        if os.path.isdir(d):
+            try:
+                _DLL_DIR_HANDLES.append(os.add_dll_directory(d))
+            except OSError:
+                pass
+
+
+_register_frozen_dll_dirs()
+
 if "--version" in sys.argv:
-    print("TraductorAudio v2.0.0")
+    print("TraductorAudio v2.0.1")
     sys.exit(0)
+
+if "--check-imports" in sys.argv:
+    try:
+        from PyQt6 import QtWidgets  # noqa: F401
+        import faster_whisper  # noqa: F401
+        import ctranslate2  # noqa: F401
+        import sentencepiece as _spm
+        _spm.SentencePieceProcessor()
+        import onnxruntime  # noqa: F401
+        import sherpa_onnx  # noqa: F401
+        import pyaudiowpatch  # noqa: F401
+        import translator_engine  # noqa: F401
+        import speaker_engine  # noqa: F401
+        print("IMPORTS_OK", flush=True)
+        sys.exit(0)
+    except Exception as exc:
+        print(f"IMPORT_CHECK_FAILED: {exc}", flush=True)
+        sys.exit(1)
 
 if "--prepare-models" in sys.argv:
     try:

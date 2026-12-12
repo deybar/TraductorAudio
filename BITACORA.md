@@ -63,6 +63,11 @@ flowchart LR
 
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.0.0/) y versionado semántico.
 
+### [2.0.1] - 2026-12-11
+#### Corregido y Mejorado
+- **Blindaje de DLLs congeladas (`*.libs`):** Registro explícito de `_internal` y `*.libs` con `os.add_dll_directory` al arranque de `main.py`.
+- **Empaquetado Windows endurecido:** Añadidos metadatos `VERSIONINFO`, bandera `--noupx`, smoke test `--check-imports` en GitHub Actions y archivo `LICENSE` (MIT).
+
 ### [2.0.0-dev] - 2026-12-10
 #### Añadido (Empaquetado Windows y Producción)
 - **Soporte Modo Congelado `.exe` (`theme_config.py`, `main.py`):** Persistencia segura de `config.json`, `traductor_audio.log` y `transcripciones/` bajo `%LOCALAPPDATA%\SuiteIALocal\TraductorAudio` cuando corre compilado con PyInstaller, más bandera CLI `--version`.
